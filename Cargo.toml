@@ -1,0 +1,92 @@
+[package]
+name = "lan-sync"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "LAN Sync Protocol core library — discovery, pairing, session crypto, and sync engine"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["sync", "pake", "lan", "pairing"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+name = "lan_sync"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = []
+# HTTPS + mDNS + server/client orchestration
+runtime = [
+    "dep:tokio",
+    "dep:axum",
+    "dep:axum-server",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:hyper-rustls",
+    "dep:http-body-util",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio-rustls",
+    "dep:reqwest",
+    "dep:mdns-sd",
+    "dep:parking_lot",
+    "dep:futures",
+    "dep:if-addrs",
+]
+# C ABI for C++ / HarmonyOS NAPI
+ffi = ["runtime"]
+
+[dependencies]
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+pakery-core = "0.6"
+pakery-crypto = { version = "0.6", features = ["p256", "spake2"] }
+pakery-spake2 = "0.6"
+rand = "0.8"
+rand_core = "0.10"
+rcgen = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# runtime / ffi
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"], optional = true }
+axum = { version = "0.8", features = ["json"], optional = true }
+# tls-rustls-no-provider：避免与 ring 同时启用 aws-lc-rs，导致 CryptoProvider 无法自动选择
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"], optional = true }
+tower = { version = "0.5", optional = true }
+tower-http = { version = "0.6", features = ["cors"], optional = true }
+hyper = { version = "1", optional = true }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "native-tokio", "logging"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider"], optional = true }
+mdns-sd = { version = "0.13", optional = true }
+parking_lot = { version = "0.12", optional = true }
+futures = { version = "0.3", optional = true }
+if-addrs = { version = "0.13", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

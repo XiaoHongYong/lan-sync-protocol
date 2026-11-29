@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+/target/
+Cargo.lock
+**/*.rs.bk
+.idea/
+.vscode/
+*.swp
+*.swo
+ohos/entry/oh_modules/liblansync.so

@@ -1,0 +1,398 @@
+//! Axum HTTPS routes for the sync server.
+
+use super::ServerState;
+use crate::api::{
+    paths, DeviceAuthConfirmRequest, DeviceAuthConfirmResponse, DeviceAuthRequest,
+    DeviceAuthResponse, PairingConfirmRequest, PairingIdRequest, PairingJoinRequest,
+    PairingJoinResponse, SyncAckRequest, SyncAckResponse, SyncPullRequest, SyncPushRequest,
+    SyncSnapshotRequest, SyncStatusRequest, API_V,
+};
+use crate::constants::{DEFAULT_CAPABILITIES, KEY_LEN};
+use crate::discovery::{HealthInfo, ServerInfo};
+use crate::error::{Error, ErrorCode};
+use crate::pairing::PairingStatusView;
+use crate::node::ContentProvider;
+use crate::runtime::node_bridge::HostTx;
+use crate::runtime::persist::{data_path, write_json};
+use crate::store::DeviceStore;
+use crate::util::now_ms;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use axum_server::tls_rustls::RustlsConfig;
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+type AppState = Arc<ServerState>;
+
+pub async fn serve(
+    state: AppState,
+    addr: SocketAddr,
+    cert_pem: String,
+    key_pem: String,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let tls = RustlsConfig::from_pem(cert_pem.into_bytes(), key_pem.into_bytes())
+        .await
+        .map_err(|e| Error::Storage(format!("tls config: {e}")))?;
+
+    let app = Router::new()
+        .route(paths::SERVER_INFO, get(server_info))
+        .route(paths::SERVER_HEALTH, get(server_health))
+        .route(paths::PAIRING_JOIN, post(pairing_join))
+        .route(paths::PAIRING_CONFIRM, post(pairing_confirm))
+        .route(paths::PAIRING_STATUS, post(pairing_status))
+        .route(paths::PAIRING_COMPLETE, post(pairing_complete))
+        .route(paths::PAIRING_CANCEL, post(pairing_cancel))
+        .route(paths::DEVICE_AUTH, post(device_auth))
+        .route(paths::DEVICE_AUTH_CONFIRM, post(device_auth_confirm))
+        .route(paths::DEVICE_HEARTBEAT, post(device_heartbeat))
+        .route(paths::SYNC_STATUS, post(sync_status))
+        .route(paths::SYNC_SNAPSHOT, post(sync_snapshot))
+        .route(paths::SYNC_PULL, post(sync_pull))
+        .route(paths::SYNC_PUSH, post(sync_push))
+        .route(paths::SYNC_ACK, post(sync_ack))
+        .route(
+            "/api/v1/files/{transfer_id}/chunks/{index}",
+            get(file_chunk_stub).post(file_chunk_stub),
+        )
+        .with_state(state);
+
+    let handle = axum_server::Handle::new();
+    let handle2 = handle.clone();
+    tokio::spawn(async move {
+        let _ = shutdown.await;
+        handle2.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+    });
+
+    eprintln!("[lan-sync] HTTPS bind_rustls {addr}");
+    axum_server::bind_rustls(addr, tls)
+        .handle(handle)
+        .serve(app.into_make_service())
+        .await
+        .map_err(|e| Error::Storage(format!("https serve: {e}")))
+}
+
+async fn server_info(State(state): State<AppState>) -> impl IntoResponse {
+    let info = ServerInfo {
+        protocol_version: crate::constants::PROTOCOL_VERSION,
+        server_id: state.identity.server_id().clone(),
+        server_name: state.identity.server_name().to_string(),
+        product: state.config.product.clone(),
+        public_key: state.identity.public_key_b64(),
+        public_key_fingerprint: state.identity.key_fingerprint(),
+        tls_certificate_sha256: state.identity.tls_fingerprint(),
+        capabilities: if state.config.capabilities.is_empty() {
+            DEFAULT_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            state.config.capabilities.clone()
+        },
+    };
+    Json(info)
+}
+
+async fn server_health() -> impl IntoResponse {
+    Json(HealthInfo {
+        status: "ok".into(),
+        protocol_version: crate::constants::PROTOCOL_VERSION,
+        server_time: now_ms(),
+    })
+}
+
+async fn pairing_join(
+    State(state): State<AppState>,
+    Json(req): Json<PairingJoinRequest>,
+) -> Result<Json<PairingJoinResponse>, ApiError> {
+    let mut pm = state.pairing.lock();
+    let (pairing_id, server_share) = pm.join(&req.client_share)?;
+    Ok(Json(PairingJoinResponse {
+        v: API_V,
+        pairing_id,
+        server_share,
+    }))
+}
+
+async fn pairing_confirm(
+    State(state): State<AppState>,
+    Json(req): Json<PairingConfirmRequest>,
+) -> Result<StatusCode, ApiError> {
+    let mut pm = state.pairing.lock();
+    pm.confirm(&req.pairing_id, &req.metadata, &req.mac)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pairing_status(
+    State(state): State<AppState>,
+    Json(req): Json<PairingIdRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut pm = state.pairing.lock();
+    let view = pm.status(&req.pairing_id)?;
+    let body = match view {
+        PairingStatusView::Approved {
+            metadata_b64,
+            mac_b64,
+        } => serde_json::json!({
+            "state": "approved",
+            "metadata": metadata_b64,
+            "mac": mac_b64,
+        }),
+        PairingStatusView::State { state } => serde_json::json!({ "state": state }),
+    };
+    Ok(Json(body))
+}
+
+async fn pairing_complete(
+    State(state): State<AppState>,
+    Json(req): Json<PairingIdRequest>,
+) -> Result<StatusCode, ApiError> {
+    let record = {
+        let mut pm = state.pairing.lock();
+        pm.complete(&req.pairing_id)?
+    };
+    state.devices.put_device(&record).await?;
+    let list = state.devices.list_devices().await?;
+    write_json(&data_path(&state.config.data_dir, "devices.json"), &list)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pairing_cancel(
+    State(state): State<AppState>,
+    Json(req): Json<PairingIdRequest>,
+) -> Result<StatusCode, ApiError> {
+    let mut pm = state.pairing.lock();
+    pm.cancel(Some(&req.pairing_id))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn device_auth(
+    State(state): State<AppState>,
+    Json(req): Json<DeviceAuthRequest>,
+) -> Result<Json<DeviceAuthResponse>, ApiError> {
+    let device = state
+        .devices
+        .get_device(&req.device_id)
+        .await?
+        .ok_or_else(|| Error::protocol(ErrorCode::Unauthenticated, "unknown device"))?;
+    let mut sessions = state.sessions.lock();
+    let identity = &state.identity;
+    let result = sessions.start_auth(
+        &device,
+        |msg| identity.sign(msg),
+        &req.device_id,
+        &req.key_id,
+        &req.client_ephemeral,
+        &req.client_nonce,
+    )?;
+    Ok(Json(DeviceAuthResponse {
+        v: API_V,
+        session_id: result.session_id,
+        server_ephemeral: result.server_ephemeral,
+        server_nonce: result.server_nonce,
+        server_signature: result.server_signature,
+        expires_in: result.expires_in,
+    }))
+}
+
+async fn device_auth_confirm(
+    State(state): State<AppState>,
+    Json(req): Json<DeviceAuthConfirmRequest>,
+) -> Result<Json<DeviceAuthConfirmResponse>, ApiError> {
+    let devices = state.devices.list_devices().await?;
+    let mut last_err = Error::protocol(ErrorCode::Unauthenticated, "unknown session");
+    for device in devices {
+        let mut sessions = state.sessions.lock();
+        match sessions.confirm_auth(
+            &device,
+            &req.session_id,
+            &req.client_signature,
+            &req.mac,
+        ) {
+            Ok(result) => {
+                return Ok(Json(DeviceAuthConfirmResponse {
+                    v: API_V,
+                    mac: result.mac,
+                    session_expires_at: result.session_expires_at,
+                }));
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(ApiError(last_err))
+}
+
+async fn device_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, _plain) = open_envelope(&state, "POST", paths::DEVICE_HEARTBEAT, &headers, &body)?;
+    let expires = {
+        let mut sessions = state.sessions.lock();
+        sessions.heartbeat(&sid)?
+    };
+    let resp = serde_json::json!({ "session_expires_at": expires });
+    seal_json(&state, &sid, "POST", paths::DEVICE_HEARTBEAT, &resp)
+}
+
+async fn sync_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_STATUS, &headers, &body)?;
+    let req: SyncStatusRequest = serde_json::from_slice(&plain)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    let mut tx = HostTx::default();
+    let status = state.sync.status(&device_id, req.cursor, &mut tx).await?;
+    seal_json(&state, &sid, "POST", paths::SYNC_STATUS, &status)
+}
+
+async fn sync_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_SNAPSHOT, &headers, &body)?;
+    let req: SyncSnapshotRequest = serde_json::from_slice(&plain)?;
+    let mut tx = HostTx::default();
+    let page = state
+        .sync
+        .snapshot_page(
+            req.snapshot_id.as_ref(),
+            req.collections.as_deref(),
+            req.cursor.as_deref(),
+            req.limit,
+            &mut tx,
+        )
+        .await?;
+    seal_json(&state, &sid, "POST", paths::SYNC_SNAPSHOT, &page)
+}
+
+async fn sync_pull(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_PULL, &headers, &body)?;
+    let req: SyncPullRequest = serde_json::from_slice(&plain)?;
+    let resp = state
+        .sync
+        .pull(req.after_sequence, req.limit, req.collections.as_deref())
+        .await?;
+    seal_json(&state, &sid, "POST", paths::SYNC_PULL, &resp)
+}
+
+async fn sync_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_PUSH, &headers, &body)?;
+    let req: SyncPushRequest = serde_json::from_slice(&plain)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    let specs = state.node.collections().await?;
+    let mut tx = HostTx::default();
+    let outcome = state
+        .sync
+        .push(state.node.as_ref(), &mut tx, &device_id, &req.changes, &specs)
+        .await?;
+    seal_json(&state, &sid, "POST", paths::SYNC_PUSH, &outcome)
+}
+
+async fn sync_ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_ACK, &headers, &body)?;
+    let req: SyncAckRequest = serde_json::from_slice(&plain)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    state.sync.ack(&device_id, req.sequence).await?;
+    let resp = SyncAckResponse {
+        acked: req.sequence,
+    };
+    seal_json(&state, &sid, "POST", paths::SYNC_ACK, &resp)
+}
+
+async fn file_chunk_stub(
+    Path((_transfer_id, _index)): Path<(String, u32)>,
+) -> Result<StatusCode, ApiError> {
+    Err(ApiError(Error::protocol(
+        ErrorCode::Internal,
+        "file chunk transfer not yet enabled in this build",
+    )))
+}
+
+fn open_envelope(
+    state: &ServerState,
+    method: &str,
+    path: &str,
+    _headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(crate::ids::SessionId, Vec<u8>), ApiError> {
+    let envelope: crate::crypto::envelope::Envelope = serde_json::from_slice(body)?;
+    let mut sessions = state.sessions.lock();
+    let session = sessions.get_mut(&envelope.sid)?;
+    let key: [u8; KEY_LEN] = *session.c2s_key();
+    let plain = session.open(&key, method, path, &envelope)?;
+    Ok((envelope.sid.clone(), plain))
+}
+
+fn seal_json<T: serde::Serialize>(
+    state: &ServerState,
+    sid: &crate::ids::SessionId,
+    method: &str,
+    path: &str,
+    value: &T,
+) -> Result<Json<Value>, ApiError> {
+    let plain = serde_json::to_vec(value)?;
+    let mut sessions = state.sessions.lock();
+    let session = sessions.get_mut(sid)?;
+    let key: [u8; KEY_LEN] = *session.s2c_key();
+    let env = session.seal(&key, method, path, &plain)?;
+    Ok(Json(serde_json::to_value(env)?))
+}
+
+struct ApiError(Error);
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        Self(e)
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        Self(Error::Serde(e))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self
+            .0
+            .code()
+            .map(|c| {
+                StatusCode::from_u16(c.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            })
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = Json(self.0.to_body());
+        (status, body).into_response()
+    }
+}
