@@ -24,6 +24,42 @@ fn set_last_error(msg: impl Into<String>) {
     LAST_ERROR.with(|e| *e.borrow_mut() = msg.into());
 }
 
+#[cfg(test)]
+mod alloc_string_tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn lansync_alloc_string_lossy_utf8() {
+        // café 的 latin1 写法：c a f 0xE9 —— 非法 UTF-8，旧逻辑会返回 null。
+        let mut bytes = b"{\"title\":\"caf".to_vec();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(b"\"}");
+        bytes.push(0);
+        let ptr = lansync_alloc_string(bytes.as_ptr() as *const c_char);
+        assert!(!ptr.is_null(), "lossy alloc must succeed for invalid utf-8");
+        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { lansync_free(ptr as *mut c_void) };
+        assert!(s.contains("caf"));
+        assert!(s.contains('\u{FFFD}') || s.contains('?'));
+    }
+
+    #[test]
+    fn lansync_alloc_string_roundtrip_valid_utf8() {
+        let input = std::ffi::CString::new("你好 MusicPlayer").unwrap();
+        let ptr = lansync_alloc_string(input.as_ptr());
+        assert!(!ptr.is_null());
+        let out = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { lansync_free(ptr as *mut c_void) };
+        assert_eq!(out, "你好 MusicPlayer");
+    }
+
+    #[test]
+    fn lansync_alloc_string_null_input() {
+        assert!(lansync_alloc_string(std::ptr::null()).is_null());
+    }
+}
+
 fn err_to_code(e: &crate::error::Error) -> i32 {
     set_last_error(e.to_string());
     match e.code() {
@@ -442,6 +478,41 @@ pub extern "C" fn lansync_client_sync_once(
                 Ok(Err(e)) => err_to_code(&e),
                 Err(_) => {
                     set_last_error("native panic in sync_once");
+                    -99
+                }
+            }
+        }
+        _ => -4,
+    }
+}
+
+/// Download one file into the host FileReceiver; optional summary JSON.
+#[no_mangle]
+pub extern "C" fn lansync_client_download_file(
+    handle: *mut LanSyncHandle,
+    file_id: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let Ok(id) = cstr(file_id) else {
+        set_last_error("invalid file_id");
+        return -2;
+    };
+    match h {
+        LanSyncHandle::Client(c) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.download_file(id))) {
+                Ok(Ok(json)) => {
+                    if out_json.is_null() {
+                        0
+                    } else {
+                        set_out_string(out_json, &json)
+                    }
+                }
+                Ok(Err(e)) => err_to_code(&e),
+                Err(_) => {
+                    set_last_error("native panic in download_file");
                     -99
                 }
             }

@@ -3,23 +3,27 @@
 use super::ServerState;
 use crate::api::{
     paths, DeviceAuthConfirmRequest, DeviceAuthConfirmResponse, DeviceAuthRequest,
-    DeviceAuthResponse, PairingConfirmRequest, PairingIdRequest, PairingJoinRequest,
+    DeviceAuthResponse, FileCancelResponse, FileCompleteRequest, FileCompleteResponse,
+    FilePrepareDownloadResponse, FilePrepareRequest, FilePrepareUploadResponse,
+    FileStatusResponse, PairingConfirmRequest, PairingIdRequest, PairingJoinRequest,
     PairingJoinResponse, SyncAckRequest, SyncAckResponse, SyncPullRequest, SyncPushRequest,
     SyncSnapshotRequest, SyncStatusRequest, API_V,
 };
 use crate::constants::{DEFAULT_CAPABILITIES, KEY_LEN};
 use crate::discovery::{HealthInfo, ServerInfo};
 use crate::error::{Error, ErrorCode};
-use crate::pairing::PairingStatusView;
+use crate::ids::{SessionId, TransferId};
 use crate::node::ContentProvider;
+use crate::pairing::PairingStatusView;
 use crate::runtime::node_bridge::HostTx;
 use crate::runtime::persist::{data_path, write_json};
 use crate::store::DeviceStore;
+use crate::types::file::{TransferDirection, TransferState};
 use crate::util::now_ms;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
@@ -30,18 +34,9 @@ use tokio::sync::oneshot;
 
 type AppState = Arc<ServerState>;
 
-pub async fn serve(
-    state: AppState,
-    addr: SocketAddr,
-    cert_pem: String,
-    key_pem: String,
-    shutdown: oneshot::Receiver<()>,
-) -> Result<(), Error> {
-    let tls = RustlsConfig::from_pem(cert_pem.into_bytes(), key_pem.into_bytes())
-        .await
-        .map_err(|e| Error::Storage(format!("tls config: {e}")))?;
-
-    let app = Router::new()
+/// Build the Axum router (shared by TLS serve and unit tests).
+pub(crate) fn app_router(state: AppState) -> Router {
+    Router::new()
         .route(paths::SERVER_INFO, get(server_info))
         .route(paths::SERVER_HEALTH, get(server_health))
         .route(paths::PAIRING_JOIN, post(pairing_join))
@@ -59,11 +54,32 @@ pub async fn serve(
         .route(paths::SYNC_PULL, post(sync_pull))
         .route(paths::SYNC_PUSH, post(sync_push))
         .route(paths::SYNC_ACK, post(sync_ack))
+        .route(paths::FILES_PREPARE, post(files_prepare))
         .route(
             "/api/v1/files/{transfer_id}/chunks/{index}",
-            get(file_chunk_stub).post(file_chunk_stub),
+            put(file_chunk_put).get(file_chunk_get),
         )
-        .with_state(state);
+        .route(
+            "/api/v1/files/{transfer_id}/complete",
+            post(files_complete),
+        )
+        .route("/api/v1/files/{transfer_id}/status", post(files_status))
+        .route("/api/v1/files/{transfer_id}/cancel", post(files_cancel))
+        .with_state(state)
+}
+
+pub async fn serve(
+    state: AppState,
+    addr: SocketAddr,
+    cert_pem: String,
+    key_pem: String,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let tls = RustlsConfig::from_pem(cert_pem.into_bytes(), key_pem.into_bytes())
+        .await
+        .map_err(|e| Error::Storage(format!("tls config: {e}")))?;
+
+    let app = app_router(state);
 
     let handle = axum_server::Handle::new();
     let handle2 = handle.clone();
@@ -377,13 +393,234 @@ async fn sync_ack(
     seal_json(&state, &sid, "POST", paths::SYNC_ACK, &resp)
 }
 
-async fn file_chunk_stub(
-    Path((_transfer_id, _index)): Path<(String, u32)>,
+async fn files_prepare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (sid, plain) = open_envelope(&state, "POST", paths::FILES_PREPARE, &headers, &body)?;
+    let req: FilePrepareRequest = serde_json::from_slice(&plain)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    match req.direction {
+        TransferDirection::Upload => {
+            let size = req.size.ok_or_else(|| {
+                Error::protocol(ErrorCode::BadRequest, "size required for upload")
+            })?;
+            let sha256 = req.sha256.ok_or_else(|| {
+                Error::protocol(ErrorCode::BadRequest, "sha256 required for upload")
+            })?;
+            let chunk_size = req.chunk_size.ok_or_else(|| {
+                Error::protocol(ErrorCode::BadRequest, "chunk_size required for upload")
+            })?;
+            let total_chunks = req.total_chunks.ok_or_else(|| {
+                Error::protocol(ErrorCode::BadRequest, "total_chunks required for upload")
+            })?;
+            let record = state
+                .transfers
+                .prepare_upload(
+                    state.node.as_ref(),
+                    &device_id,
+                    &req.file_id,
+                    size,
+                    &sha256,
+                    chunk_size,
+                    total_chunks,
+                )
+                .await?;
+            let resp = FilePrepareUploadResponse {
+                transfer_id: record.transfer_id,
+                received_chunks: record.received_chunks,
+                expires_at: record.expires_at,
+            };
+            seal_json(&state, &sid, "POST", paths::FILES_PREPARE, &resp)
+        }
+        TransferDirection::Download => {
+            let record = state
+                .transfers
+                .prepare_download(state.node.as_ref(), &device_id, &req.file_id)
+                .await?;
+            let resp = FilePrepareDownloadResponse {
+                transfer_id: record.transfer_id,
+                size: record.size,
+                sha256: record.sha256,
+                chunk_size: record.chunk_size,
+                total_chunks: record.total_chunks,
+                expires_at: record.expires_at,
+            };
+            seal_json(&state, &sid, "POST", paths::FILES_PREPARE, &resp)
+        }
+    }
+}
+
+async fn file_chunk_put(
+    State(state): State<AppState>,
+    Path((transfer_id, index)): Path<(String, u32)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<StatusCode, ApiError> {
-    Err(ApiError(Error::protocol(
-        ErrorCode::Internal,
-        "file chunk transfer not yet enabled in this build",
-    )))
+    let sid = session_id_from_header(&headers)?;
+    let transfer_id = TransferId::parse(&transfer_id)?;
+    let (device_id, c2s) = {
+        let mut sessions = state.sessions.lock();
+        let session = sessions.get_mut(&sid)?;
+        (session.device_id.clone(), *session.c2s_key())
+    };
+    let record = state
+        .transfers
+        .get_for_device(&transfer_id, &device_id)
+        .await?;
+    if record.direction != TransferDirection::Upload {
+        return Err(ApiError(Error::protocol(
+            ErrorCode::Conflict,
+            "transfer is not an upload",
+        )));
+    }
+    if index >= record.total_chunks {
+        return Err(ApiError(Error::protocol(
+            ErrorCode::BadRequest,
+            "chunk index out of range",
+        )));
+    }
+    let key = state.transfers.transfer_key(&c2s, &transfer_id)?;
+    state
+        .transfers
+        .open_chunk(&key, state.node.as_ref(), &record, index, &body)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn file_chunk_get(
+    State(state): State<AppState>,
+    Path((transfer_id, index)): Path<(String, u32)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let sid = session_id_from_header(&headers)?;
+    let transfer_id = TransferId::parse(&transfer_id)?;
+    let (device_id, s2c) = {
+        let mut sessions = state.sessions.lock();
+        let session = sessions.get_mut(&sid)?;
+        (session.device_id.clone(), *session.s2c_key())
+    };
+    let record = state
+        .transfers
+        .get_for_device(&transfer_id, &device_id)
+        .await?;
+    if record.direction != TransferDirection::Download {
+        return Err(ApiError(Error::protocol(
+            ErrorCode::Conflict,
+            "transfer is not a download",
+        )));
+    }
+    if index >= record.total_chunks {
+        return Err(ApiError(Error::protocol(
+            ErrorCode::BadRequest,
+            "chunk index out of range",
+        )));
+    }
+    let key = state.transfers.transfer_key(&s2c, &transfer_id)?;
+    let sealed = state
+        .transfers
+        .read_sealed_chunk(&key, state.node.as_ref(), &record, index)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [("content-type", "application/octet-stream")],
+        sealed,
+    )
+        .into_response())
+}
+
+async fn files_complete(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let path = paths::files_complete(&transfer_id);
+    let (sid, plain) = open_envelope(&state, "POST", &path, &headers, &body)?;
+    let req: FileCompleteRequest = serde_json::from_slice(&plain)?;
+    let transfer_id = TransferId::parse(&transfer_id)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    // Upload：服务端校验分块并落盘；Download：客户端已收齐后告知服务端标记完成。
+    let _record = state
+        .transfers
+        .get_for_device(&transfer_id, &device_id)
+        .await?;
+    state
+        .transfers
+        .complete(state.node.as_ref(), &device_id, &transfer_id, &req.sha256)
+        .await?;
+    let resp = FileCompleteResponse {
+        state: TransferState::Complete,
+    };
+    seal_json(&state, &sid, "POST", &path, &resp)
+}
+
+async fn files_status(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let path = paths::files_status(&transfer_id);
+    let (sid, _plain) = open_envelope(&state, "POST", &path, &headers, &body)?;
+    let transfer_id = TransferId::parse(&transfer_id)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    let record = state
+        .transfers
+        .get_for_device(&transfer_id, &device_id)
+        .await?;
+    let resp = FileStatusResponse {
+        state: record.state,
+        received_chunks: record.received_chunks,
+        total_chunks: record.total_chunks,
+    };
+    seal_json(&state, &sid, "POST", &path, &resp)
+}
+
+async fn files_cancel(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let path = paths::files_cancel(&transfer_id);
+    let (sid, _plain) = open_envelope(&state, "POST", &path, &headers, &body)?;
+    let transfer_id = TransferId::parse(&transfer_id)?;
+    let device_id = {
+        let mut sessions = state.sessions.lock();
+        sessions.get_mut(&sid)?.device_id.clone()
+    };
+    state
+        .transfers
+        .cancel(state.node.as_ref(), &device_id, &transfer_id)
+        .await?;
+    let resp = FileCancelResponse {
+        state: TransferState::Cancelled,
+    };
+    seal_json(&state, &sid, "POST", &path, &resp)
+}
+
+fn session_id_from_header(headers: &HeaderMap) -> Result<SessionId, ApiError> {
+    let value = headers
+        .get("X-Sync-Session")
+        .or_else(|| headers.get("x-sync-session"))
+        .ok_or_else(|| {
+            Error::protocol(ErrorCode::Unauthenticated, "missing X-Sync-Session header")
+        })?;
+    let s = value
+        .to_str()
+        .map_err(|_| Error::protocol(ErrorCode::BadRequest, "invalid X-Sync-Session header"))?;
+    Ok(SessionId::parse(s)?)
 }
 
 fn open_envelope(

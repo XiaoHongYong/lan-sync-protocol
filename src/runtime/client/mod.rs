@@ -1,18 +1,20 @@
 //! Sync client runtime: discovery, pairing, auth, sync cycle.
 
 use crate::api::{
-    paths, DeviceAuthConfirmRequest, DeviceAuthRequest, DeviceAuthResponse, PairingConfirmRequest,
+    paths, DeviceAuthConfirmRequest, DeviceAuthRequest, DeviceAuthResponse, FileCompleteRequest,
+    FileCompleteResponse, FilePrepareDownloadResponse, FilePrepareRequest, PairingConfirmRequest,
     PairingIdRequest, PairingJoinRequest, PairingJoinResponse, SyncPullRequest, SyncPushRequest,
     SyncSnapshotRequest, SyncStatusRequest, API_V,
 };
 use crate::auth::{ClientAuth, Session};
 use crate::constants::KEY_LEN;
+use crate::crypto::chunk::{decrypt_chunk, derive_transfer_key, ChunkAad};
 use crate::crypto::envelope::Envelope;
 use crate::crypto::identity::DeviceIdentity;
 use crate::discovery::{filter_paired, filter_unpaired, CandidateFilter, ServerCandidate, ServerInfo};
 use crate::error::{Error, ErrorCode, Result};
 use crate::ids::ServerId;
-use crate::node::ContentProvider;
+use crate::node::{ContentProvider, FileReceiver};
 use crate::pairing::ClientPairing;
 use crate::runtime::config::ProductConfig;
 use crate::runtime::identity_store::load_or_create_device_identity;
@@ -23,10 +25,12 @@ use crate::store::memory::{MemoryCursorStore, MemoryOutboxStore, MemoryPairingSt
 use crate::store::PairingStore;
 use crate::sync::{ClientSyncEngine, PushOutcome, SnapshotPageResponse, SyncStatus};
 use crate::types::device::PairingRecord;
+use crate::types::file::{FileStat, TransferDirection, TransferState};
 use crate::types::sync::PullResponse;
 use crate::util::now_ms;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -478,10 +482,13 @@ impl SyncClient {
         });
         if let Err(ref e) = result {
             eprintln!("[lan-sync] connect failed: {e}");
-            if matches!(
-                e.code(),
-                Some(ErrorCode::Unauthenticated) | Some(ErrorCode::DeviceRevoked)
-            ) {
+            // 仅在设备确已失效时清配对；unknown session 等瞬时错误保留 pairing.json。
+            let msg = e.to_string().to_ascii_lowercase();
+            let should_unpair = matches!(e.code(), Some(ErrorCode::DeviceRevoked))
+                || msg.contains("unknown device")
+                || msg.contains("device revoked")
+                || msg.contains("连接被拒绝");
+            if should_unpair {
                 let _ = self.unpair();
             }
         } else {
@@ -596,6 +603,132 @@ impl SyncClient {
         result
     }
 
+    /// Download one file by `file_id` into the host [`FileReceiver`].
+    ///
+    /// Returns JSON: `{file_id,size,sha256,total_chunks}`. Requires an active session.
+    pub fn download_file(&self, file_id: &str) -> Result<String> {
+        if file_id.is_empty() {
+            return Err(Error::InvalidState("empty file_id".into()));
+        }
+        let mut cs = self
+            .session
+            .lock()
+            .take()
+            .ok_or_else(|| Error::InvalidState("not connected".into()))?;
+        let result = self.runtime.block_on(async {
+            let prep_req = FilePrepareRequest {
+                direction: TransferDirection::Download,
+                file_id: file_id.to_string(),
+                size: None,
+                sha256: None,
+                chunk_size: None,
+                total_chunks: None,
+            };
+            // prepare 会在服务端算整文件 SHA256，可能远超 bootstrap_http 的 12s。
+            let prep_http = file_http()?;
+            let prep: FilePrepareDownloadResponse = sealed_roundtrip_with_http(
+                &mut cs,
+                &prep_http,
+                "POST",
+                paths::FILES_PREPARE,
+                &prep_req,
+            )
+            .await?;
+
+            let meta = FileStat {
+                file_id: file_id.to_string(),
+                size: prep.size,
+                sha256: prep.sha256.clone(),
+                chunk_size: prep.chunk_size,
+                total_chunks: prep.total_chunks,
+            };
+            self.node.begin(&meta).await?;
+
+            let s2c = *cs.session.s2c_key();
+            let key = derive_transfer_key(&s2c, &prep.transfer_id)?;
+            let http = file_http()?;
+            let mut hasher = Sha256::new();
+
+            for index in 0..prep.total_chunks {
+                let path = paths::files_chunk(prep.transfer_id.as_str(), index);
+                let url = format!("{}{}", cs.base_url, path);
+                let resp = http
+                    .get(&url)
+                    .header("X-Sync-Session", cs.session.session_id.as_str())
+                    .send()
+                    .await
+                    .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+                let status = resp.status();
+                let sealed = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+                if !status.is_success() {
+                    let _ = self.node.abort(file_id).await;
+                    return Err(map_http_error_body(&sealed, status));
+                }
+                let aad = ChunkAad {
+                    transfer_id: &prep.transfer_id,
+                    chunk_index: index,
+                    total_chunks: prep.total_chunks,
+                    file_size: prep.size,
+                    file_sha256: &prep.sha256,
+                    direction: TransferDirection::Download,
+                };
+                let plain = match decrypt_chunk(&key, &aad, &sealed) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = self.node.abort(file_id).await;
+                        return Err(e);
+                    }
+                };
+                hasher.update(&plain);
+                if let Err(e) = self.node.write_chunk(file_id, index, &plain).await {
+                    let _ = self.node.abort(file_id).await;
+                    return Err(e);
+                }
+            }
+
+            let digest = hex::encode(hasher.finalize());
+            if digest != prep.sha256 {
+                let _ = self.node.abort(file_id).await;
+                return Err(Error::protocol(
+                    ErrorCode::Conflict,
+                    "downloaded sha256 mismatch",
+                ));
+            }
+
+            if let Err(e) = self.node.complete(file_id, &prep.sha256).await {
+                let _ = self.node.abort(file_id).await;
+                return Err(e);
+            }
+
+            let complete_path = paths::files_complete(prep.transfer_id.as_str());
+            let complete_req = FileCompleteRequest {
+                sha256: prep.sha256.clone(),
+            };
+            let done: FileCompleteResponse =
+                sealed_roundtrip(&mut cs, "POST", &complete_path, &complete_req).await?;
+            if done.state != TransferState::Complete {
+                return Err(Error::protocol(
+                    ErrorCode::Conflict,
+                    "server did not mark transfer complete",
+                ));
+            }
+
+            Ok(serde_json::json!({
+                "file_id": file_id,
+                "size": prep.size,
+                "sha256": prep.sha256,
+                "total_chunks": prep.total_chunks,
+                "chunk_size": prep.chunk_size,
+            })
+            .to_string())
+        });
+        *self.session.lock() = Some(cs);
+        result
+    }
+
     /// Clear pairing record.
     pub fn unpair(&self) -> Result<()> {
         self.runtime
@@ -627,12 +760,22 @@ async fn sealed_roundtrip<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     path: &str,
     body: &T,
 ) -> Result<R> {
+    let http = cs.http.clone();
+    sealed_roundtrip_with_http(cs, &http, method, path, body).await
+}
+
+async fn sealed_roundtrip_with_http<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    cs: &mut ClientSession,
+    http: &reqwest::Client,
+    method: &str,
+    path: &str,
+    body: &T,
+) -> Result<R> {
     let plain = serde_json::to_vec(body)?;
     let key: [u8; KEY_LEN] = *cs.session.c2s_key();
     let env = cs.session.seal(&key, method, path, &plain)?;
     let url = format!("{}{}", cs.base_url, path);
-    let resp = cs
-        .http
+    let resp = http
         .request(method.parse().unwrap_or(reqwest::Method::POST), &url)
         .json(&env)
         .send()
@@ -779,6 +922,21 @@ fn bootstrap_http() -> Result<reqwest::Client> {
         .map_err(|e| Error::Storage(format!("http client: {}", error_chain(&e))))
 }
 
+/// Longer timeout for file prepare (server-side SHA256) and encrypted chunks.
+fn file_http() -> Result<reqwest::Client> {
+    crate::runtime::ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(10))
+        // prepare_download 可能在服务端整文件哈希；分块传输也可能较慢。
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| Error::Storage(format!("http client: {}", error_chain(&e))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +955,430 @@ mod tests {
             https_url("::1", 18443, "/x").unwrap(),
             "https://[::1]:18443/x"
         );
+    }
+
+    #[test]
+    fn normalize_endpoint_cases() {
+        assert_eq!(
+            normalize_endpoint("192.168.3.88:18443", 0).unwrap(),
+            ("192.168.3.88".into(), 18443)
+        );
+        assert_eq!(
+            normalize_endpoint("192.168.3.88", 18443).unwrap(),
+            ("192.168.3.88".into(), 18443)
+        );
+        assert_eq!(
+            normalize_endpoint("[::1]", 18443).unwrap(),
+            ("::1".into(), 18443)
+        );
+        assert!(normalize_endpoint("", 18443).is_err());
+        // 右侧不是纯数字端口 → 整段当作 host，端口回落到默认
+        assert_eq!(
+            normalize_endpoint("host:notport", 0).unwrap(),
+            ("host:notport".into(), crate::constants::DEFAULT_PORT)
+        );
+    }
+
+    #[test]
+    fn map_http_error_body_localizes_known_messages() {
+        let cases = [
+            (
+                r#"{"error":{"code":"unauthenticated","message":"unknown device"}}"#,
+                ErrorCode::Unauthenticated,
+                "连接被拒绝：电脑已移除此设备，请重新加入",
+            ),
+            (
+                r#"{"error":{"code":"device_revoked","message":"device revoked"}}"#,
+                ErrorCode::DeviceRevoked,
+                "连接被拒绝：电脑已移除此设备，请重新加入",
+            ),
+            (
+                r#"{"error":{"code":"pairing_failed","message":"pairing expired"}}"#,
+                ErrorCode::PairingFailed,
+                "验证码已过期，请在电脑上重新生成后再配对",
+            ),
+            (
+                r#"{"error":{"code":"conflict","message":"no active pairing session"}}"#,
+                ErrorCode::Conflict,
+                "电脑尚未生成验证码，请先在电脑网页点击「生成验证码」后再配对",
+            ),
+        ];
+        for (json, code, msg) in cases {
+            let err = map_http_error_body(json.as_bytes(), reqwest::StatusCode::UNAUTHORIZED);
+            assert_eq!(err.code(), Some(code), "json={json}");
+            assert_eq!(err.to_string(), format!("{code}: {msg}"));
+        }
+    }
+
+    #[test]
+    fn map_http_error_body_falls_back_for_non_json() {
+        let err = map_http_error_body(b"plain boom", reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(err, Error::Storage(_)));
+        assert!(err.to_string().contains("500"));
+        assert!(err.to_string().contains("plain boom"));
+    }
+
+    /// 端到端：服务端 FileProvider + 客户端 download_file → FileReceiver 落盘校验。
+    #[test]
+    fn download_file_e2e_pair_connect_and_fetch() {
+        use crate::runtime::alloc::{alloc_bytes, alloc_cstring};
+        use crate::runtime::server::SyncServer;
+        use sha2::{Digest, Sha256};
+        use std::ffi::{c_void, CStr};
+        use std::os::raw::c_char;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        const FILE_ID: &str = "e2e-song";
+        let payload: Vec<u8> = (0u8..200).cycle().take(2500).collect();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let chunk_size = 1024u64;
+
+        struct ProviderBlob {
+            data: Vec<u8>,
+            sha256: String,
+            chunk_size: u64,
+        }
+        struct ReceiverState {
+            begun: bool,
+            chunks: Vec<(u32, Vec<u8>)>,
+            completed_sha: Option<String>,
+        }
+
+        unsafe extern "C" fn file_stat(
+            userdata: *mut c_void,
+            file_id: *const c_char,
+            out_json: *mut *mut c_char,
+        ) -> i32 {
+            let blob = &*(userdata as *const StdMutex<ProviderBlob>);
+            let b = blob.lock().unwrap();
+            let id = CStr::from_ptr(file_id).to_str().unwrap_or("");
+            if id != FILE_ID {
+                return -1;
+            }
+            let total = b.data.len().div_ceil(b.chunk_size as usize).max(1) as u32;
+            let json = serde_json::json!({
+                "file_id": FILE_ID,
+                "size": b.data.len(),
+                "sha256": b.sha256,
+                "chunk_size": b.chunk_size,
+                "total_chunks": total,
+            })
+            .to_string();
+            *out_json = alloc_cstring(&json);
+            0
+        }
+        unsafe extern "C" fn file_read_chunk(
+            userdata: *mut c_void,
+            file_id: *const c_char,
+            chunk_index: u32,
+            out_buf: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32 {
+            let blob = &*(userdata as *const StdMutex<ProviderBlob>);
+            let b = blob.lock().unwrap();
+            let id = CStr::from_ptr(file_id).to_str().unwrap_or("");
+            if id != FILE_ID {
+                return -1;
+            }
+            let start = chunk_index as usize * b.chunk_size as usize;
+            if start >= b.data.len() && !(b.data.is_empty() && chunk_index == 0) {
+                return -1;
+            }
+            let end = (start + b.chunk_size as usize).min(b.data.len());
+            let (ptr, len) = alloc_bytes(&b.data[start..end]);
+            *out_buf = ptr;
+            *out_len = len;
+            0
+        }
+        unsafe extern "C" fn file_begin(userdata: *mut c_void, _meta: *const c_char) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let mut g = st.lock().unwrap();
+            g.begun = true;
+            g.chunks.clear();
+            g.completed_sha = None;
+            0
+        }
+        unsafe extern "C" fn file_write_chunk(
+            userdata: *mut c_void,
+            _file_id: *const c_char,
+            chunk_index: u32,
+            data: *const u8,
+            len: usize,
+        ) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let slice = if len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(data, len)
+            };
+            st.lock().unwrap().chunks.push((chunk_index, slice.to_vec()));
+            0
+        }
+        unsafe extern "C" fn file_complete(
+            userdata: *mut c_void,
+            _file_id: *const c_char,
+            sha256_hex: *const c_char,
+        ) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let sha = CStr::from_ptr(sha256_hex)
+                .to_str()
+                .unwrap_or("")
+                .to_string();
+            st.lock().unwrap().completed_sha = Some(sha);
+            0
+        }
+        unsafe extern "C" fn file_abort(_userdata: *mut c_void, _file_id: *const c_char) -> i32 {
+            0
+        }
+
+        let provider = Box::into_raw(Box::new(StdMutex::new(ProviderBlob {
+            data: payload.clone(),
+            sha256: sha.clone(),
+            chunk_size,
+        })));
+        let receiver = Arc::new(StdMutex::new(ReceiverState {
+            begun: false,
+            chunks: vec![],
+            completed_sha: None,
+        }));
+        let receiver_ptr = Arc::into_raw(receiver.clone()) as *mut c_void;
+
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let server_dir = std::env::temp_dir().join(format!(
+            "lan-sync-dl-srv-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let client_dir = std::env::temp_dir().join(format!(
+            "lan-sync-dl-cli-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::create_dir_all(&server_dir);
+        let _ = std::fs::create_dir_all(&client_dir);
+
+        let mut srv_cfg = ProductConfig::music_player("E2E-Server", server_dir.to_string_lossy());
+        srv_cfg.port = port;
+        let server_cb = HostNodeCallbacks {
+            userdata: provider as *mut c_void,
+            file_stat: Some(file_stat),
+            file_read_chunk: Some(file_read_chunk),
+            ..HostNodeCallbacks::default()
+        };
+        let mut server = SyncServer::create(srv_cfg, server_cb).expect("server create");
+        server.start().expect("server start");
+        let server_id = server.state().identity.server_id().as_str().to_string();
+
+        let client_cb = HostNodeCallbacks {
+            userdata: receiver_ptr,
+            file_begin: Some(file_begin),
+            file_write_chunk: Some(file_write_chunk),
+            file_complete: Some(file_complete),
+            file_abort: Some(file_abort),
+            ..HostNodeCallbacks::default()
+        };
+        let mut cli_cfg = ProductConfig::harmony_client("E2E-Phone", client_dir.to_string_lossy());
+        cli_cfg.port = port;
+        let client = SyncClient::create(cli_cfg, client_cb).expect("client create");
+
+        let cand = client
+            .add_manual_server("127.0.0.1", port)
+            .expect("add_manual_server");
+        assert!(!cand.is_empty());
+
+        let (passcode, _) = server.create_pairing().expect("create_pairing");
+        let approve_server = server.state();
+        let approve_handle = std::thread::spawn(move || {
+            // 等客户端 join/confirm 进入 verified
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut pm = approve_server.pairing.lock();
+                if pm.approve(&approve_server.identity).is_ok() {
+                    return;
+                }
+            }
+            panic!("approve timeout");
+        });
+        client
+            .pair(&server_id, &passcode)
+            .expect("pair");
+        approve_handle.join().expect("approve thread");
+
+        client.connect().expect("connect");
+        let summary = client.download_file(FILE_ID).expect("download_file");
+        let v: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(v["file_id"], FILE_ID);
+        assert_eq!(v["size"], payload.len() as u64);
+        assert_eq!(v["sha256"], sha);
+
+        let got = {
+            let g = receiver.lock().unwrap();
+            assert!(g.begun);
+            assert_eq!(g.completed_sha.as_deref(), Some(sha.as_str()));
+            let mut chunks = g.chunks.clone();
+            chunks.sort_by_key(|(i, _)| *i);
+            chunks.into_iter().flat_map(|(_, d)| d).collect::<Vec<_>>()
+        };
+        assert_eq!(got, payload);
+
+        server.stop();
+        // leak provider/receiver boxes intentionally for test process simplicity
+        let _ = provider;
+        let _ = receiver_ptr;
+    }
+
+    /// 对接本机已启动的 MusicPlayer（127.0.0.1:18443 + LocalServer:12120）。
+    /// 手动跑：`LAN_SYNC_LIVE=1 cargo test --features ffi download_file_live_desktop -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn download_file_live_desktop() {
+        use crate::runtime::alloc::alloc_cstring;
+        use sha2::{Digest, Sha256};
+        use std::ffi::{c_void, CStr};
+        use std::os::raw::c_char;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        if std::env::var("LAN_SYNC_LIVE").ok().as_deref() != Some("1") {
+            eprintln!("skip: set LAN_SYNC_LIVE=1");
+            return;
+        }
+
+        let file_path = std::env::var("LAN_SYNC_LIVE_FILE").unwrap_or_else(|_| {
+            "/Users/henry_xiao/Mp3/M2M/M2M _ Pretty Boy.mp3".into()
+        });
+        let expected = std::fs::read(&file_path).expect("read local mp3");
+        let expected_sha = hex::encode(Sha256::digest(&expected));
+        let file_id = format!("path:{file_path}");
+
+        struct ReceiverState {
+            chunks: Vec<(u32, Vec<u8>)>,
+            completed_sha: Option<String>,
+        }
+        unsafe extern "C" fn file_begin(userdata: *mut c_void, _meta: *const c_char) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let mut g = st.lock().unwrap();
+            g.chunks.clear();
+            g.completed_sha = None;
+            0
+        }
+        unsafe extern "C" fn file_write_chunk(
+            userdata: *mut c_void,
+            _file_id: *const c_char,
+            chunk_index: u32,
+            data: *const u8,
+            len: usize,
+        ) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let slice = if len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(data, len)
+            };
+            st.lock().unwrap().chunks.push((chunk_index, slice.to_vec()));
+            0
+        }
+        unsafe extern "C" fn file_complete(
+            userdata: *mut c_void,
+            _file_id: *const c_char,
+            sha256_hex: *const c_char,
+        ) -> i32 {
+            let st = &*(userdata as *const StdMutex<ReceiverState>);
+            let sha = CStr::from_ptr(sha256_hex)
+                .to_str()
+                .unwrap_or("")
+                .to_string();
+            st.lock().unwrap().completed_sha = Some(sha);
+            0
+        }
+        unsafe extern "C" fn file_abort(_userdata: *mut c_void, _file_id: *const c_char) -> i32 {
+            0
+        }
+
+        let receiver = Arc::new(StdMutex::new(ReceiverState {
+            chunks: vec![],
+            completed_sha: None,
+        }));
+        let receiver_ptr = Arc::into_raw(receiver.clone()) as *mut c_void;
+        let client_dir = std::env::temp_dir().join(format!(
+            "lan-sync-live-cli-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&client_dir);
+        let client_cb = HostNodeCallbacks {
+            userdata: receiver_ptr,
+            file_begin: Some(file_begin),
+            file_write_chunk: Some(file_write_chunk),
+            file_complete: Some(file_complete),
+            file_abort: Some(file_abort),
+            ..HostNodeCallbacks::default()
+        };
+        let client = SyncClient::create(
+            ProductConfig::harmony_client("LiveVerify", client_dir.to_string_lossy()),
+            client_cb,
+        )
+        .expect("client");
+
+        fn curl_json(method: &str, url: &str) -> serde_json::Value {
+            let out = std::process::Command::new("curl")
+                .args(["-s", "-m", "5", "-X", method, url])
+                .output()
+                .expect("curl");
+            assert!(out.status.success(), "curl {url} failed");
+            serde_json::from_slice(&out.stdout).unwrap_or(serde_json::json!({}))
+        }
+
+        let _ = curl_json("POST", "http://127.0.0.1:12120/api/v1/sync/server/cancel");
+        let created = curl_json("POST", "http://127.0.0.1:12120/api/v1/sync/server/pairing");
+        let passcode = created["passcode"].as_str().expect("passcode").to_string();
+        eprintln!("live pairing passcode={passcode}");
+
+        let info: serde_json::Value = serde_json::from_str(
+            &client
+                .add_manual_server("127.0.0.1", 18443)
+                .expect("add_manual"),
+        )
+        .expect("candidate json");
+        let server_id = info["txt"]["sid"]
+            .as_str()
+            .or_else(|| info["server_id"].as_str())
+            .expect("sid")
+            .to_string();
+
+        let approve = std::thread::spawn(|| {
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(250));
+                let st = curl_json("GET", "http://127.0.0.1:12120/api/v1/sync/server/pairing");
+                let state = st.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                if state == "pending_approval" {
+                    let _ = curl_json("POST", "http://127.0.0.1:12120/api/v1/sync/server/approve");
+                    return;
+                }
+            }
+            panic!("live approve timeout");
+        });
+        client.pair(&server_id, &passcode).expect("pair");
+        approve.join().expect("approve");
+        client.connect().expect("connect");
+
+        let summary = client.download_file(&file_id).expect("download_file");
+        eprintln!("download summary={summary}");
+        let v: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(v["sha256"], expected_sha);
+        assert_eq!(v["size"], expected.len() as u64);
+
+        let got = {
+            let g = receiver.lock().unwrap();
+            assert_eq!(g.completed_sha.as_deref(), Some(expected_sha.as_str()));
+            let mut chunks = g.chunks.clone();
+            chunks.sort_by_key(|(i, _)| *i);
+            chunks.into_iter().flat_map(|(_, d)| d).collect::<Vec<_>>()
+        };
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+        let _ = alloc_cstring; // silence if unused in some cfgs
+        let _ = receiver_ptr;
     }
 }

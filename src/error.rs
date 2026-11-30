@@ -191,3 +191,41 @@ impl From<rcgen::Error> for Error {
         Self::Crypto(format!("certificate generation failed: {err}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_code_http_status_mapping() {
+        assert_eq!(ErrorCode::BadRequest.http_status(), 400);
+        assert_eq!(ErrorCode::Unauthenticated.http_status(), 401);
+        assert_eq!(ErrorCode::SessionExpired.http_status(), 401);
+        assert_eq!(ErrorCode::DeviceRevoked.http_status(), 403);
+        assert_eq!(ErrorCode::Forbidden.http_status(), 403);
+        assert_eq!(ErrorCode::PairingFailed.http_status(), 403);
+        assert_eq!(ErrorCode::NotFound.http_status(), 404);
+        assert_eq!(ErrorCode::Conflict.http_status(), 409);
+        assert_eq!(ErrorCode::ResetRequired.http_status(), 409);
+        assert_eq!(ErrorCode::PayloadTooLarge.http_status(), 413);
+        assert_eq!(ErrorCode::RateLimited.http_status(), 429);
+        assert_eq!(ErrorCode::Internal.http_status(), 500);
+    }
+
+    #[test]
+    fn protocol_error_to_body_preserves_code() {
+        let err = Error::protocol(ErrorCode::Unauthenticated, "unknown device");
+        let body = err.to_body();
+        assert_eq!(body.error.code, "unauthenticated");
+        assert_eq!(body.error.message, "unknown device");
+    }
+
+    #[test]
+    fn non_protocol_error_to_body_is_internal() {
+        let err = Error::Node("read_snapshot failed: -1".into());
+        let body = err.to_body();
+        assert_eq!(body.error.code, "internal");
+        assert!(body.error.message.contains("read_snapshot"));
+        assert_eq!(err.code(), None);
+    }
+}

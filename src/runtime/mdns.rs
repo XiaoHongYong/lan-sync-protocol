@@ -3,11 +3,11 @@
 use crate::constants::MDNS_SERVICE_TYPE;
 use crate::discovery::{MdnsTxt, ServerCandidate};
 use crate::error::{Error, Result};
-use crate::ids::ServerId;
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent};
+#[cfg(not(target_os = "macos"))]
+use mdns_sd::ServiceInfo;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Keep the mDNS advertisement alive while this guard is held.
@@ -19,8 +19,6 @@ pub struct MdnsRegistration {
     /// macOS：走系统 `dns-sd -R`（Bonjour/mDNSResponder），自建 mdns-sd 绑 5353 时局域网设备看不到。
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
-    #[cfg(target_os = "macos")]
-    fullname: String,
 }
 
 impl Drop for MdnsRegistration {
@@ -103,7 +101,6 @@ fn register_server_macos(
     eprintln!("[lan-sync] mDNS registered (Bonjour) fullname={fullname} port={port}");
     Ok(MdnsRegistration {
         child: Some(child),
-        fullname,
     })
 }
 
@@ -279,11 +276,6 @@ pub fn browse_servers(timeout: Duration) -> Result<Vec<ServerCandidate>> {
     Ok(list)
 }
 
-/// Convenience: parse server id from candidate TXT.
-pub fn candidate_server_id(c: &ServerCandidate) -> &ServerId {
-    &c.txt.sid
-}
-
 fn sanitize_instance_name(name: &str) -> String {
     let trimmed = name.trim();
     let base = if trimmed.is_empty() {
@@ -367,9 +359,6 @@ fn local_ipv4s() -> Vec<IpAddr> {
         })
         .collect()
 }
-
-/// Shared daemon handle type alias for documentation.
-pub type SharedDaemon = Arc<ServiceDaemon>;
 
 #[cfg(test)]
 mod hostname_tests {

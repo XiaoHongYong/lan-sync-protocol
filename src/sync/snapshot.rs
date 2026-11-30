@@ -112,3 +112,101 @@ impl<S: SnapshotStore> SnapshotManager<S> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::memory::MemorySnapshotStore;
+    use crate::types::change::Entity;
+    use crate::types::sync::{CollectionSpec, SnapshotPage};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct MemTx;
+    struct StaticProvider {
+        items: Vec<Entity>,
+    }
+
+    #[async_trait]
+    impl ContentProvider for StaticProvider {
+        type Tx = MemTx;
+        async fn collections(&self) -> Result<Vec<CollectionSpec>> {
+            Ok(vec![CollectionSpec {
+                name: "notes".into(),
+                schema_version: 1,
+            }])
+        }
+        async fn read_snapshot(
+            &self,
+            _tx: &mut MemTx,
+            collection: &str,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<SnapshotPage> {
+            Ok(SnapshotPage {
+                items: self
+                    .items
+                    .iter()
+                    .filter(|e| e.collection == collection)
+                    .cloned()
+                    .collect(),
+                next_cursor: None,
+                done: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_page_expired_returns_reset_required() {
+        let store = Arc::new(MemorySnapshotStore::default());
+        let mgr = SnapshotManager::new(store.clone());
+        let snapshot_id = SnapshotId::generate();
+        let meta = SnapshotMeta {
+            snapshot_id: snapshot_id.clone(),
+            snapshot_sequence: 1,
+            collections: vec!["notes".into()],
+            expires_at: now_ms() - 1,
+            created_at: now_ms() - 10_000,
+        };
+        store.put_entities(&snapshot_id, &[]).await.unwrap();
+        store.put_meta(&meta).await.unwrap();
+        let err = mgr.read_page(&snapshot_id, None, 10).await.unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::ResetRequired));
+    }
+
+    #[tokio::test]
+    async fn create_then_read_roundtrip() {
+        let store = Arc::new(MemorySnapshotStore::default());
+        let mgr = SnapshotManager::new(store);
+        let provider = StaticProvider {
+            items: vec![Entity {
+                collection: "notes".into(),
+                entity_id: "a".into(),
+                payload: serde_json::json!({"t": 1}),
+                updated_at: now_ms(),
+            }],
+        };
+        let mut tx = MemTx;
+        let meta = mgr
+            .create(&provider, &mut tx, &["notes".to_string()], 3)
+            .await
+            .unwrap();
+        assert_eq!(meta.snapshot_sequence, 3);
+        let (m, items, next, done) = mgr.read_page(&meta.snapshot_id, None, 10).await.unwrap();
+        assert_eq!(m.snapshot_id, meta.snapshot_id);
+        assert_eq!(items.len(), 1);
+        assert!(done);
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_unknown_snapshot_not_found() {
+        let store = Arc::new(MemorySnapshotStore::default());
+        let mgr = SnapshotManager::new(store);
+        let err = mgr
+            .read_page(&SnapshotId::generate(), None, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::NotFound));
+    }
+}

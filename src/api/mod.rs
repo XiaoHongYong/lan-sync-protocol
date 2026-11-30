@@ -3,7 +3,7 @@
 use crate::crypto::envelope::Envelope;
 use crate::ids::{DeviceId, KeyId, PairingId, SessionId, SnapshotId, TransferId};
 use crate::types::change::PushChange;
-use crate::types::file::TransferDirection;
+use crate::types::file::{TransferDirection, TransferState};
 use serde::{Deserialize, Serialize};
 
 /// API version field used on unencrypted handshake bodies.
@@ -241,6 +241,31 @@ pub struct FileCompleteRequest {
     pub sha256: String,
 }
 
+/// File complete response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileCompleteResponse {
+    /// Transfer state (`complete`).
+    pub state: TransferState,
+}
+
+/// File status response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatusResponse {
+    /// Current transfer state.
+    pub state: TransferState,
+    /// Chunks already received on the server (upload).
+    pub received_chunks: Vec<u32>,
+    /// Total chunks.
+    pub total_chunks: u32,
+}
+
+/// File cancel response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileCancelResponse {
+    /// Transfer state (`cancelled`).
+    pub state: TransferState,
+}
+
 /// Envelope alias for documentation clarity.
 pub type EncryptedBody = Envelope;
 
@@ -284,4 +309,24 @@ pub mod paths {
     pub const SYNC_RESET: &str = "/api/v1/sync/reset";
     /// File prepare.
     pub const FILES_PREPARE: &str = "/api/v1/files/prepare";
+
+    /// Chunk path: `/api/v1/files/{transfer_id}/chunks/{index}`.
+    pub fn files_chunk(transfer_id: &str, index: u32) -> String {
+        format!("/api/v1/files/{transfer_id}/chunks/{index}")
+    }
+
+    /// Complete path for a transfer.
+    pub fn files_complete(transfer_id: &str) -> String {
+        format!("/api/v1/files/{transfer_id}/complete")
+    }
+
+    /// Status path for a transfer.
+    pub fn files_status(transfer_id: &str) -> String {
+        format!("/api/v1/files/{transfer_id}/status")
+    }
+
+    /// Cancel path for a transfer.
+    pub fn files_cancel(transfer_id: &str) -> String {
+        format!("/api/v1/files/{transfer_id}/cancel")
+    }
 }

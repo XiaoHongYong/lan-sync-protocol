@@ -372,4 +372,26 @@ mod tests {
         assert!(o.is_device(&d));
         assert_eq!(OriginId::parse(o.as_str()).unwrap(), o);
     }
+
+    #[test]
+    fn device_id_parse_rejects_invalid() {
+        assert!(DeviceId::parse("short").is_err());
+        assert!(DeviceId::parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+        let ok = DeviceId::generate();
+        assert_eq!(DeviceId::parse(ok.as_str()).unwrap(), ok);
+    }
+
+    #[test]
+    fn snapshot_id_roundtrip() {
+        let id = SnapshotId::generate();
+        assert!(id.as_str().starts_with("snap-"));
+        assert_eq!(SnapshotId::parse(id.as_str()).unwrap(), id);
+        assert!(SnapshotId::parse("snap-not-hex").is_err());
+    }
+
+    #[test]
+    fn key_id_parse_rejects_wrong_prefix() {
+        assert!(KeyId::parse("kid-0123456789abcdef").is_err());
+        assert!(KeyId::parse("dk-short").is_err());
+    }
 }

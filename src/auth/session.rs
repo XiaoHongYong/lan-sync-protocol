@@ -256,6 +256,19 @@ impl SessionManager {
         mac_b64: &str,
     ) -> Result<AuthConfirmResult> {
         self.gc();
+        // 先 peek：HTTP 层会对设备列表逐个尝试；错设备不得消费 pending。
+        let pending_device = self
+            .pending
+            .get(session_id)
+            .ok_or_else(|| Error::protocol(ErrorCode::Unauthenticated, "unknown session"))?
+            .device_id
+            .clone();
+        if &pending_device != &device.device_id {
+            return Err(Error::protocol(
+                ErrorCode::Unauthenticated,
+                "device mismatch",
+            ));
+        }
         let pending = self
             .pending
             .remove(session_id)
@@ -610,5 +623,218 @@ mod tests {
             s.open(&key, "POST", "/api/v1/sync/status", &env).unwrap()
         };
         assert_eq!(plain, b"{\"cursor\":0}");
+    }
+
+    #[test]
+    fn start_auth_rejects_revoked_device() {
+        let server = ServerIdentity::generate("S").unwrap();
+        let device_identity = DeviceIdentity::generate();
+        let device = DeviceRecord {
+            device_id: device_identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: device_identity.public_key_b64(),
+            key_id: device_identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Revoked,
+        };
+        let mut mgr = SessionManager::new(server.server_id().clone());
+        let mut client = ClientAuth::new(
+            device_identity,
+            server.server_id().clone(),
+            &server.public_key_b64(),
+        )
+        .unwrap();
+        let (did, kid, c_eph, c_nonce) = client.begin().unwrap();
+        let err = mgr
+            .start_auth(
+                &device,
+                |t| server.sign(t),
+                &DeviceId::parse(&did).unwrap(),
+                &KeyId::parse(&kid).unwrap(),
+                &c_eph,
+                &c_nonce,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::DeviceRevoked));
+        assert!(err.to_string().contains("device revoked"));
+    }
+
+    #[test]
+    fn heartbeat_extends_idle_deadline() {
+        let server = ServerIdentity::generate("S").unwrap();
+        let device_identity = DeviceIdentity::generate();
+        let device = DeviceRecord {
+            device_id: device_identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: device_identity.public_key_b64(),
+            key_id: device_identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        let mut mgr = SessionManager::new(server.server_id().clone());
+        let mut client = ClientAuth::new(
+            device_identity,
+            server.server_id().clone(),
+            &server.public_key_b64(),
+        )
+        .unwrap();
+        let (did, kid, c_eph, c_nonce) = client.begin().unwrap();
+        let start = mgr
+            .start_auth(
+                &device,
+                |t| server.sign(t),
+                &DeviceId::parse(&did).unwrap(),
+                &KeyId::parse(&kid).unwrap(),
+                &c_eph,
+                &c_nonce,
+            )
+            .unwrap();
+        let (c_sig, c_mac) = client
+            .on_auth_response(
+                start.session_id.clone(),
+                &start.server_ephemeral,
+                &start.server_nonce,
+                &start.server_signature,
+            )
+            .unwrap();
+        mgr.confirm_auth(&device, &start.session_id, &c_sig, &c_mac)
+            .unwrap();
+        let before = {
+            let s = mgr.get_mut(&start.session_id).unwrap();
+            s.idle_expires_at
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let after = mgr.heartbeat(&start.session_id).unwrap();
+        assert!(after >= before);
+        let idle = mgr.get_mut(&start.session_id).unwrap().idle_expires_at;
+        assert!(idle >= before);
+    }
+
+    #[test]
+    fn heartbeat_unknown_session_fails() {
+        let mut mgr = SessionManager::new(ServerId::generate());
+        let err = mgr.heartbeat(&SessionId::generate()).unwrap_err();
+        assert!(err.code().is_some());
+    }
+
+    #[test]
+    fn close_device_sessions_drops_active() {
+        let server = ServerIdentity::generate("S").unwrap();
+        let device_identity = DeviceIdentity::generate();
+        let device = DeviceRecord {
+            device_id: device_identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: device_identity.public_key_b64(),
+            key_id: device_identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        let mut mgr = SessionManager::new(server.server_id().clone());
+        let mut client = ClientAuth::new(
+            device_identity,
+            server.server_id().clone(),
+            &server.public_key_b64(),
+        )
+        .unwrap();
+        let (did, kid, c_eph, c_nonce) = client.begin().unwrap();
+        let start = mgr
+            .start_auth(
+                &device,
+                |t| server.sign(t),
+                &DeviceId::parse(&did).unwrap(),
+                &KeyId::parse(&kid).unwrap(),
+                &c_eph,
+                &c_nonce,
+            )
+            .unwrap();
+        let (c_sig, c_mac) = client
+            .on_auth_response(
+                start.session_id.clone(),
+                &start.server_ephemeral,
+                &start.server_nonce,
+                &start.server_signature,
+            )
+            .unwrap();
+        mgr.confirm_auth(&device, &start.session_id, &c_sig, &c_mac)
+            .unwrap();
+        assert!(mgr.get_mut(&start.session_id).is_ok());
+        mgr.close_device_sessions(&device.device_id);
+        assert!(mgr.get_mut(&start.session_id).is_err());
+    }
+
+    #[test]
+    fn confirm_auth_skips_other_devices_without_consuming_pending() {
+        let server = ServerIdentity::generate("S").unwrap();
+        let device_a = DeviceIdentity::generate();
+        let device_b = DeviceIdentity::generate();
+        let record_a = DeviceRecord {
+            device_id: device_a.device_id().clone(),
+            device_name: "A".into(),
+            device_type: "phone".into(),
+            public_key: device_a.public_key_b64(),
+            key_id: device_a.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        let record_b = DeviceRecord {
+            device_id: device_b.device_id().clone(),
+            device_name: "B".into(),
+            device_type: "phone".into(),
+            public_key: device_b.public_key_b64(),
+            key_id: device_b.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+
+        let mut mgr = SessionManager::new(server.server_id().clone());
+        let mut client = ClientAuth::new(
+            device_b,
+            server.server_id().clone(),
+            &server.public_key_b64(),
+        )
+        .unwrap();
+        let (did, kid, c_eph, c_nonce) = client.begin().unwrap();
+        let start = mgr
+            .start_auth(
+                &record_b,
+                |t| server.sign(t),
+                &DeviceId::parse(&did).unwrap(),
+                &KeyId::parse(&kid).unwrap(),
+                &c_eph,
+                &c_nonce,
+            )
+            .unwrap();
+        let (c_sig, c_mac) = client
+            .on_auth_response(
+                start.session_id.clone(),
+                &start.server_ephemeral,
+                &start.server_nonce,
+                &start.server_signature,
+            )
+            .unwrap();
+
+        // 模拟 HTTP 层按设备列表顺序尝试：先 A 再 B。
+        let mismatch = mgr
+            .confirm_auth(&record_a, &start.session_id, &c_sig, &c_mac)
+            .unwrap_err();
+        assert!(mismatch.to_string().contains("device mismatch"));
+        let ok = mgr
+            .confirm_auth(&record_b, &start.session_id, &c_sig, &c_mac)
+            .unwrap();
+        assert!(ok.session_expires_at > 0);
+        assert!(mgr.get_mut(&start.session_id).is_ok());
     }
 }

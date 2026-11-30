@@ -864,4 +864,49 @@ mod tests {
         mgr.confirm(&pairing_id, &meta, &mac).unwrap();
         assert_eq!(mgr.session().unwrap().state, PairingState::Verified);
     }
+
+    #[test]
+    fn cancel_clears_active_session() {
+        let server = ServerIdentity::generate("Desk").unwrap();
+        let mut mgr = PairingManager::new();
+        let (_, pid) = mgr.create_session(&server).unwrap();
+        mgr.cancel(Some(&pid)).unwrap();
+        assert_eq!(mgr.session().unwrap().state, PairingState::Cancelled);
+    }
+
+    #[test]
+    fn reject_requires_verified_state() {
+        let server = ServerIdentity::generate("Desk").unwrap();
+        let mut mgr = PairingManager::new();
+        let _ = mgr.create_session(&server).unwrap();
+        let err = mgr.reject().unwrap_err();
+        assert!(err.to_string().contains("not verified"));
+    }
+
+    #[test]
+    fn confirm_with_bad_mac_fails() {
+        let server = ServerIdentity::generate("Desk").unwrap();
+        let mut mgr = PairingManager::new();
+        let (passcode, _) = {
+            let (pc, pid) = mgr.create_session(&server).unwrap();
+            (pc.to_string(), pid)
+        };
+        let (mut client, client_share) = ClientPairing::start(
+            &passcode,
+            server.server_id().clone(),
+            server.key_fingerprint(),
+            server.tls_fingerprint(),
+            "Phone",
+            "harmonyos",
+        )
+        .unwrap();
+        let (pairing_id, server_share) = mgr.join(&client_share).unwrap();
+        let (meta_b64, _mac_b64) = client
+            .on_join_response(pairing_id.clone(), &server_share)
+            .unwrap();
+        let err = mgr
+            .confirm(&pairing_id, &meta_b64, "AAAAAAAAAAAAAAAAAAAAAA")
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::PairingFailed));
+    }
 }

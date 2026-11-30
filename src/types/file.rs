@@ -1,6 +1,6 @@
 //! File transfer types.
 
-use crate::ids::TransferId;
+use crate::ids::{DeviceId, TransferId};
 use serde::{Deserialize, Serialize};
 
 /// File transfer direction.
@@ -33,6 +33,9 @@ pub struct FileStat {
 pub struct TransferRecord {
     /// Transfer id.
     pub transfer_id: TransferId,
+    /// 发起该传输的已认证设备（其他设备不得复用 transfer_id）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_device_id: Option<DeviceId>,
     /// Application file id.
     pub file_id: String,
     /// Direction.

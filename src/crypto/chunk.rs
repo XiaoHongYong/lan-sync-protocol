@@ -140,4 +140,56 @@ mod tests {
         bad_aad.chunk_index = 3;
         assert!(decrypt_chunk(&key, &bad_aad, &ct).is_err());
     }
+
+    #[test]
+    fn decrypt_rejects_truncated_body() {
+        let tid = TransferId::generate();
+        let key = derive_transfer_key(&[1u8; 32], &tid).unwrap();
+        let aad = ChunkAad {
+            transfer_id: &tid,
+            chunk_index: 0,
+            total_chunks: 1,
+            file_size: 1,
+            file_sha256: "ab",
+            direction: TransferDirection::Download,
+        };
+        let err = decrypt_chunk(&key, &aad, &[1, 2, 3]).unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::BadRequest));
+        assert!(err.to_string().contains("too short"));
+    }
+
+    #[test]
+    fn decrypt_rejects_wrong_transfer_key() {
+        let tid = TransferId::generate();
+        let key_ok = derive_transfer_key(&[1u8; 32], &tid).unwrap();
+        let key_bad = derive_transfer_key(&[2u8; 32], &tid).unwrap();
+        let aad = ChunkAad {
+            transfer_id: &tid,
+            chunk_index: 0,
+            total_chunks: 1,
+            file_size: 3,
+            file_sha256: "x",
+            direction: TransferDirection::Upload,
+        };
+        let ct = encrypt_chunk(&key_ok, &aad, b"xyz").unwrap();
+        let err = decrypt_chunk(&key_bad, &aad, &ct).unwrap_err();
+        assert!(err.to_string().contains("authentication failed"));
+    }
+
+    #[test]
+    fn direction_bound_into_aad() {
+        let tid = TransferId::generate();
+        let key = derive_transfer_key(&[7u8; 32], &tid).unwrap();
+        let mut aad = ChunkAad {
+            transfer_id: &tid,
+            chunk_index: 0,
+            total_chunks: 1,
+            file_size: 2,
+            file_sha256: "y",
+            direction: TransferDirection::Upload,
+        };
+        let ct = encrypt_chunk(&key, &aad, b"ok").unwrap();
+        aad.direction = TransferDirection::Download;
+        assert!(decrypt_chunk(&key, &aad, &ct).is_err());
+    }
 }

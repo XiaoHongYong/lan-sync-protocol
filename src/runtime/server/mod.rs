@@ -278,6 +278,13 @@ impl Drop for SyncServer {
 }
 
 #[cfg(test)]
+impl SyncServer {
+    pub(crate) fn state_arc(&self) -> Arc<ServerState> {
+        self.state.clone()
+    }
+}
+
+#[cfg(test)]
 mod server_start_smoke {
     use crate::runtime::{HostNodeCallbacks, ProductConfig, SyncServer};
     use std::thread;
@@ -303,4 +310,608 @@ mod server_start_smoke {
         s.stop();
     }
 }
+
+#[cfg(test)]
+mod http_route_tests {
+    use super::*;
+    use crate::api::paths;
+    use crate::crypto::identity::DeviceIdentity;
+    use crate::error::ErrorBody;
+    use crate::ids::DeviceId;
+    use crate::types::device::DeviceStatus;
+    use crate::util::now_ms;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn temp_server() -> SyncServer {
+        // 并行用例不能共用 data_dir（会争用 identity / devices.json）。
+        let dir = std::env::temp_dir().join(format!(
+            "lan-sync-http-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = ProductConfig::music_player("MusicPlayer-HttpTest", dir.to_string_lossy());
+        SyncServer::create(cfg, HostNodeCallbacks::default()).expect("create")
+    }
+
+    #[tokio::test]
+    async fn device_info_unknown_returns_401() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let did = DeviceId::generate();
+        let req = Request::builder()
+            .uri(format!("{}?device_id={}", paths::DEVICE_INFO, did.as_str()))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.error.code, "unauthenticated");
+        assert_eq!(body.error.message, "unknown device");
+    }
+
+    #[tokio::test]
+    async fn device_info_known_returns_204() {
+        let server = temp_server();
+        let identity = DeviceIdentity::generate();
+        let record = DeviceRecord {
+            device_id: identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: identity.public_key_b64(),
+            key_id: identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        server
+            .state_arc()
+            .devices
+            .put_device(&record)
+            .await
+            .unwrap();
+        let app = http::app_router(server.state_arc());
+        let req = Request::builder()
+            .uri(format!(
+                "{}?device_id={}",
+                paths::DEVICE_INFO,
+                record.device_id.as_str()
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn device_auth_unknown_device_returns_401() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let identity = DeviceIdentity::generate();
+        let body = serde_json::json!({
+            "v": 1,
+            "device_id": identity.device_id().as_str(),
+            "key_id": identity.key_id().as_str(),
+            "client_ephemeral": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "client_nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(paths::DEVICE_AUTH)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let err: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.message, "unknown device");
+    }
+
+    #[tokio::test]
+    async fn revoke_device_removes_from_store() {
+        let mut server = temp_server();
+        // revoke_device 需要 runtime；start 会占 18443，用 create 后手动起 runtime 太重。
+        // 这里直接测 store + sessions 关闭路径。
+        let identity = DeviceIdentity::generate();
+        let record = DeviceRecord {
+            device_id: identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: identity.public_key_b64(),
+            key_id: identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        let state = server.state_arc();
+        state.devices.put_device(&record).await.unwrap();
+        assert!(state
+            .devices
+            .get_device(&record.device_id)
+            .await
+            .unwrap()
+            .is_some());
+        let removed = state.devices.remove_device(&record.device_id).await.unwrap();
+        assert!(removed);
+        assert!(state
+            .devices
+            .get_device(&record.device_id)
+            .await
+            .unwrap()
+            .is_none());
+        let _ = &mut server;
+    }
+
+    #[tokio::test]
+    async fn server_health_ok() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let req = Request::builder()
+            .uri(paths::SERVER_HEALTH)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn file_chunk_without_session_returns_401() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/files/xfer-0123456789abcdef0123456789abcdef/chunks/0")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(vec![1, 2, 3]))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.error.message.contains("X-Sync-Session"));
+    }
+
+    #[tokio::test]
+    async fn files_prepare_without_envelope_fails() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let req = Request::builder()
+            .method("POST")
+            .uri(paths::FILES_PREPARE)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert!(
+            res.status().is_client_error() || res.status().is_server_error(),
+            "status={}",
+            res.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_join_without_session_fails() {
+        let server = temp_server();
+        let app = http::app_router(server.state_arc());
+        let body = serde_json::json!({
+            "v": 1,
+            "client_share": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(paths::PAIRING_JOIN)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert!(
+            res.status().is_client_error() || res.status().is_server_error(),
+            "status={}",
+            res.status()
+        );
+    }
+}
+
+#[cfg(test)]
+mod files_http_sealed_tests {
+    use super::*;
+    use crate::api::{
+        paths, FileCancelResponse, FileCompleteResponse, FilePrepareDownloadResponse,
+        FilePrepareUploadResponse, FileStatusResponse,
+    };
+    use crate::auth::{ClientAuth, Session};
+    use crate::crypto::chunk::decrypt_chunk;
+    use crate::crypto::envelope::Envelope;
+    use crate::crypto::identity::DeviceIdentity;
+    use crate::ids::{DeviceId, KeyId};
+    use crate::runtime::alloc::{alloc_bytes, alloc_cstring};
+    use crate::types::device::DeviceStatus;
+    use crate::types::file::{FileStat, TransferDirection, TransferState};
+    use crate::util::now_ms;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use std::ffi::{c_void, CStr};
+    use std::os::raw::c_char;
+    use std::sync::Mutex as StdMutex;
+    use tower::ServiceExt;
+
+    struct TestBlob {
+        file_id: String,
+        data: Vec<u8>,
+        sha256: String,
+        chunk_size: u64,
+    }
+
+    unsafe extern "C" fn test_file_stat(
+        userdata: *mut c_void,
+        file_id: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> i32 {
+        let store = &*(userdata as *const StdMutex<TestBlob>);
+        let blob = store.lock().unwrap();
+        let id = match CStr::from_ptr(file_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        if id != blob.file_id {
+            return -1;
+        }
+        let total_chunks = blob.data.len().div_ceil(blob.chunk_size as usize).max(1) as u32;
+        let stat = FileStat {
+            file_id: blob.file_id.clone(),
+            size: blob.data.len() as u64,
+            sha256: blob.sha256.clone(),
+            chunk_size: blob.chunk_size,
+            total_chunks,
+        };
+        let json = match serde_json::to_string(&stat) {
+            Ok(j) => j,
+            Err(_) => return -1,
+        };
+        *out_json = alloc_cstring(&json);
+        0
+    }
+
+    unsafe extern "C" fn test_file_read_chunk(
+        userdata: *mut c_void,
+        file_id: *const c_char,
+        chunk_index: u32,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32 {
+        let store = &*(userdata as *const StdMutex<TestBlob>);
+        let blob = store.lock().unwrap();
+        let id = match CStr::from_ptr(file_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        if id != blob.file_id {
+            return -1;
+        }
+        let start = chunk_index as usize * blob.chunk_size as usize;
+        if start >= blob.data.len() && !(blob.data.is_empty() && chunk_index == 0) {
+            return -1;
+        }
+        let end = (start + blob.chunk_size as usize).min(blob.data.len());
+        let slice = blob.data.get(start..end).unwrap_or(&[]);
+        let (ptr, len) = alloc_bytes(slice);
+        *out_buf = ptr;
+        *out_len = len;
+        0
+    }
+
+    async fn establish_session(state: &ServerState) -> (Session, DeviceId) {
+        let device_identity = DeviceIdentity::generate();
+        let record = DeviceRecord {
+            device_id: device_identity.device_id().clone(),
+            device_name: "Phone".into(),
+            device_type: "harmonyos".into(),
+            public_key: device_identity.public_key_b64(),
+            key_id: device_identity.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status: DeviceStatus::Active,
+        };
+        state.devices.put_device(&record).await.unwrap();
+
+        let mut client = ClientAuth::new(
+            device_identity,
+            state.identity.server_id().clone(),
+            &state.identity.public_key_b64(),
+        )
+        .unwrap();
+        let (did, kid, c_eph, c_nonce) = client.begin().unwrap();
+        let start = {
+            let mut sessions = state.sessions.lock();
+            sessions
+                .start_auth(
+                    &record,
+                    |t| state.identity.sign(t),
+                    &DeviceId::parse(&did).unwrap(),
+                    &KeyId::parse(&kid).unwrap(),
+                    &c_eph,
+                    &c_nonce,
+                )
+                .unwrap()
+        };
+        let (c_sig, c_mac) = client
+            .on_auth_response(
+                start.session_id.clone(),
+                &start.server_ephemeral,
+                &start.server_nonce,
+                &start.server_signature,
+            )
+            .unwrap();
+        let confirm = {
+            let mut sessions = state.sessions.lock();
+            sessions
+                .confirm_auth(&record, &start.session_id, &c_sig, &c_mac)
+                .unwrap()
+        };
+        let client_session = client
+            .finish(&confirm.mac, confirm.session_expires_at)
+            .unwrap();
+        (client_session, record.device_id)
+    }
+
+    async fn sealed_post(
+        app: axum::Router,
+        client: &mut Session,
+        path: &str,
+        plain: &[u8],
+    ) -> (StatusCode, Vec<u8>) {
+        let c2s = *client.c2s_key();
+        let env = client.seal(&c2s, "POST", path, plain).unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&env).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec();
+        (status, bytes)
+    }
+
+    fn open_sealed_response(client: &mut Session, path: &str, body: &[u8]) -> Vec<u8> {
+        let env: Envelope = serde_json::from_slice(body).unwrap();
+        let s2c = *client.s2c_key();
+        client.open(&s2c, "POST", path, &env).unwrap()
+    }
+
+    fn temp_server_with_files(cb: HostNodeCallbacks) -> SyncServer {
+        let dir = std::env::temp_dir().join(format!(
+            "lan-sync-files-http-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = ProductConfig::music_player("MusicPlayer-FilesHttp", dir.to_string_lossy());
+        SyncServer::create(cfg, cb).expect("create")
+    }
+
+    #[tokio::test]
+    async fn sealed_upload_prepare_put_complete_and_status() {
+        let server = temp_server_with_files(HostNodeCallbacks::default());
+        let state = server.state_arc();
+        let (mut client, _device) = establish_session(&state).await;
+        let app = http::app_router(state.clone());
+
+        let prepare_plain = serde_json::json!({
+            "direction": "upload",
+            "file_id": "file-upload-1",
+            "size": 6,
+            "sha256": "abc123",
+            "chunk_size": 4,
+            "total_chunks": 2
+        });
+        let (status, body) = sealed_post(
+            app.clone(),
+            &mut client,
+            paths::FILES_PREPARE,
+            &serde_json::to_vec(&prepare_plain).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let prep: FilePrepareUploadResponse = serde_json::from_slice(&open_sealed_response(
+            &mut client,
+            paths::FILES_PREPARE,
+            &body,
+        ))
+        .unwrap();
+        assert!(prep.received_chunks.is_empty());
+
+        let c2s = *client.c2s_key();
+        let xfer_key = state
+            .transfers
+            .transfer_key(&c2s, &prep.transfer_id)
+            .unwrap();
+        let record = state
+            .transfers
+            .get(&prep.transfer_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let chunk0 = state
+            .transfers
+            .seal_chunk(&xfer_key, &record, 0, b"aaaa")
+            .unwrap();
+        let chunk1 = state
+            .transfers
+            .seal_chunk(&xfer_key, &record, 1, b"bb")
+            .unwrap();
+
+        for (idx, sealed) in [(0u32, chunk0), (1, chunk1)] {
+            let uri = paths::files_chunk(prep.transfer_id.as_str(), idx);
+            let req = Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("content-type", "application/octet-stream")
+                .header("X-Sync-Session", client.session_id.as_str())
+                .body(Body::from(sealed))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT, "chunk {idx}");
+        }
+
+        let status_path = paths::files_status(prep.transfer_id.as_str());
+        let (st, body) = sealed_post(app.clone(), &mut client, &status_path, b"{}").await;
+        assert_eq!(st, StatusCode::OK);
+        let status_resp: FileStatusResponse = serde_json::from_slice(&open_sealed_response(
+            &mut client,
+            &status_path,
+            &body,
+        ))
+        .unwrap();
+        assert_eq!(status_resp.state, TransferState::Uploading);
+        assert_eq!(status_resp.received_chunks, vec![0, 1]);
+        assert_eq!(status_resp.total_chunks, 2);
+
+        let complete_path = paths::files_complete(prep.transfer_id.as_str());
+        let complete_plain = serde_json::json!({ "sha256": "abc123" });
+        let (st, body) = sealed_post(
+            app.clone(),
+            &mut client,
+            &complete_path,
+            &serde_json::to_vec(&complete_plain).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let done: FileCompleteResponse = serde_json::from_slice(&open_sealed_response(
+            &mut client,
+            &complete_path,
+            &body,
+        ))
+        .unwrap();
+        assert_eq!(done.state, TransferState::Complete);
+    }
+
+    #[tokio::test]
+    async fn sealed_upload_cancel() {
+        let server = temp_server_with_files(HostNodeCallbacks::default());
+        let state = server.state_arc();
+        let (mut client, _) = establish_session(&state).await;
+        let app = http::app_router(state);
+
+        let prepare_plain = serde_json::json!({
+            "direction": "upload",
+            "file_id": "file-cancel",
+            "size": 4,
+            "sha256": "s",
+            "chunk_size": 4,
+            "total_chunks": 1
+        });
+        let (status, body) = sealed_post(
+            app.clone(),
+            &mut client,
+            paths::FILES_PREPARE,
+            &serde_json::to_vec(&prepare_plain).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let prep: FilePrepareUploadResponse = serde_json::from_slice(&open_sealed_response(
+            &mut client,
+            paths::FILES_PREPARE,
+            &body,
+        ))
+        .unwrap();
+
+        let cancel_path = paths::files_cancel(prep.transfer_id.as_str());
+        let (st, body) = sealed_post(app, &mut client, &cancel_path, b"{}").await;
+        assert_eq!(st, StatusCode::OK);
+        let cancelled: FileCancelResponse =
+            serde_json::from_slice(&open_sealed_response(&mut client, &cancel_path, &body))
+                .unwrap();
+        assert_eq!(cancelled.state, TransferState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn sealed_download_prepare_and_get_chunk() {
+        let blob = Box::new(StdMutex::new(TestBlob {
+            file_id: "dl-1".into(),
+            data: b"ABCDEFGH".to_vec(),
+            sha256: "sha-dl".into(),
+            chunk_size: 4,
+        }));
+        let userdata = Box::into_raw(blob) as *mut c_void;
+        let cb = HostNodeCallbacks {
+            userdata,
+            file_stat: Some(test_file_stat),
+            file_read_chunk: Some(test_file_read_chunk),
+            ..HostNodeCallbacks::default()
+        };
+        let server = temp_server_with_files(cb);
+        let state = server.state_arc();
+        let (mut client, _) = establish_session(&state).await;
+        let app = http::app_router(state.clone());
+
+        let prepare_plain = serde_json::json!({
+            "direction": "download",
+            "file_id": "dl-1"
+        });
+        let (status, body) = sealed_post(
+            app.clone(),
+            &mut client,
+            paths::FILES_PREPARE,
+            &serde_json::to_vec(&prepare_plain).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let prep: FilePrepareDownloadResponse = serde_json::from_slice(&open_sealed_response(
+            &mut client,
+            paths::FILES_PREPARE,
+            &body,
+        ))
+        .unwrap();
+        assert_eq!(prep.size, 8);
+        assert_eq!(prep.total_chunks, 2);
+        assert_eq!(prep.sha256, "sha-dl");
+
+        let uri = paths::files_chunk(prep.transfer_id.as_str(), 0);
+        let req = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("X-Sync-Session", client.session_id.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let sealed = to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec();
+
+        let s2c = *client.s2c_key();
+        let key = state
+            .transfers
+            .transfer_key(&s2c, &prep.transfer_id)
+            .unwrap();
+        let record = state
+            .transfers
+            .get(&prep.transfer_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.direction, TransferDirection::Download);
+        let aad = crate::crypto::chunk::ChunkAad {
+            transfer_id: &record.transfer_id,
+            chunk_index: 0,
+            total_chunks: record.total_chunks,
+            file_size: record.size,
+            file_sha256: &record.sha256,
+            direction: record.direction,
+        };
+        let plain = decrypt_chunk(&key, &aad, &sealed).unwrap();
+        assert_eq!(plain, b"ABCD");
+
+        // userdata 泄漏在测试进程内可接受；避免 double-free。
+        let _ = userdata;
+    }
+}
+
 

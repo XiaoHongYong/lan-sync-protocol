@@ -642,22 +642,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn push_pull_roundtrip() {
+    fn make_engine(
+        entities: Vec<Entity>,
+    ) -> (
+        ServerSyncEngine<
+            MemoryChangeLogStore,
+            MemorySnapshotStore,
+            MemoryDeviceSyncStore,
+            EchoProvider,
+        >,
+        Arc<MemoryChangeLogStore>,
+        Arc<MemoryDeviceSyncStore>,
+        ServerId,
+    ) {
         let server_id = ServerId::generate();
         let change_log = Arc::new(MemoryChangeLogStore::default());
         let snapshots = Arc::new(MemorySnapshotStore::default());
         let device_sync = Arc::new(MemoryDeviceSyncStore::default());
         let provider = Arc::new(EchoProvider {
-            entities: Mutex::new(vec![]),
+            entities: Mutex::new(entities),
         });
         let engine = ServerSyncEngine::new(
             server_id.clone(),
             change_log.clone(),
             snapshots,
-            device_sync,
+            device_sync.clone(),
             provider,
         );
+        (engine, change_log, device_sync, server_id)
+    }
+
+    #[tokio::test]
+    async fn push_pull_roundtrip() {
+        let (engine, change_log, _, _) = make_engine(vec![]);
         let device_id = DeviceId::generate();
         let receiver = AcceptAll;
         let mut tx = MemTx;
@@ -685,5 +702,133 @@ mod tests {
         let pull = engine.pull(1, 100, None).await.unwrap();
         assert!(pull.changes.is_empty());
         assert_eq!(change_log.latest_sequence().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_sets_reset_required_when_cursor_behind_oldest() {
+        let (engine, change_log, _, _) = make_engine(vec![]);
+        let device_id = DeviceId::generate();
+        // 直接写入从 seq=5 开始的日志，模拟旧条目已 GC。
+        for seq in 5..=7 {
+            change_log
+                .append(&Change {
+                    server_sequence: seq,
+                    operation_id: OperationId::generate(),
+                    collection: "notes".into(),
+                    entity_id: format!("n{seq}"),
+                    op: ChangeOp::Upsert,
+                    origin_id: OriginId::device(&device_id),
+                    payload: Some(serde_json::json!({})),
+                    server_time: now_ms(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut tx = MemTx;
+        let status = engine.status(&device_id, 2, &mut tx).await.unwrap();
+        assert!(status.reset_required);
+        assert_eq!(status.oldest_available_sequence, 5);
+        assert_eq!(status.latest_sequence, 7);
+
+        let caught_up = engine.status(&device_id, 5, &mut tx).await.unwrap();
+        assert!(!caught_up.reset_required);
+        let at_zero = engine.status(&device_id, 0, &mut tx).await.unwrap();
+        assert!(!at_zero.reset_required);
+    }
+
+    #[tokio::test]
+    async fn snapshot_page_creates_and_pages_entities() {
+        let entities: Vec<_> = (0..5)
+            .map(|i| Entity {
+                collection: "notes".into(),
+                entity_id: format!("n{i}"),
+                payload: serde_json::json!({"i": i}),
+                updated_at: now_ms(),
+            })
+            .collect();
+        let (engine, _, _, _) = make_engine(entities);
+        let mut tx = MemTx;
+        let cols = vec!["notes".to_string()];
+        let page1 = engine
+            .snapshot_page(None, Some(&cols), None, 2, &mut tx)
+            .await
+            .unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert!(!page1.done);
+        assert!(page1.next_cursor.is_some());
+
+        let page2 = engine
+            .snapshot_page(
+                Some(&page1.snapshot_id),
+                None,
+                page1.next_cursor.as_deref(),
+                2,
+                &mut tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.items.len(), 2);
+        assert!(!page2.done);
+
+        let page3 = engine
+            .snapshot_page(
+                Some(&page1.snapshot_id),
+                None,
+                page2.next_cursor.as_deref(),
+                2,
+                &mut tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page3.items.len(), 1);
+        assert!(page3.done);
+        assert!(page3.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_requires_collections_on_first_page() {
+        let (engine, _, _, _) = make_engine(vec![]);
+        let mut tx = MemTx;
+        let err = engine
+            .snapshot_page(None, None, None, 10, &mut tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::BadRequest));
+    }
+
+    #[tokio::test]
+    async fn ack_persists_last_acked() {
+        let (engine, _, device_sync, _) = make_engine(vec![]);
+        let device_id = DeviceId::generate();
+        engine.ack(&device_id, 42).await.unwrap();
+        assert_eq!(device_sync.last_acked(&device_id).await.unwrap(), 42);
+    }
+
+    #[test]
+    fn matching_collections_intersects_by_name_and_schema() {
+        let local = vec![
+            CollectionSpec {
+                name: "notes".into(),
+                schema_version: 1,
+            },
+            CollectionSpec {
+                name: "photos".into(),
+                schema_version: 2,
+            },
+        ];
+        let remote = vec![
+            CollectionStatus {
+                name: "notes".into(),
+                schema_version: 1,
+                latest_sequence: 9,
+            },
+            CollectionStatus {
+                name: "photos".into(),
+                schema_version: 1, // schema mismatch
+                latest_sequence: 9,
+            },
+        ];
+        let matched = matching_collections(&local, &remote);
+        assert_eq!(matched, vec!["notes".to_string()]);
     }
 }

@@ -49,6 +49,44 @@ impl DeviceStore for MemoryDeviceStore {
     }
 }
 
+#[cfg(test)]
+mod device_store_tests {
+    use super::*;
+    use crate::crypto::identity::DeviceIdentity;
+    use crate::types::device::{DeviceRecord, DeviceStatus};
+    use crate::util::now_ms;
+
+    fn sample_device(status: DeviceStatus) -> DeviceRecord {
+        let id = DeviceIdentity::generate();
+        DeviceRecord {
+            device_id: id.device_id().clone(),
+            device_name: "t".into(),
+            device_type: "phone".into(),
+            public_key: id.public_key_b64(),
+            key_id: id.key_id(),
+            paired_at: now_ms(),
+            last_seen_at: now_ms(),
+            last_sync_at: now_ms(),
+            status,
+        }
+    }
+
+    #[tokio::test]
+    async fn put_get_remove_and_active_count() {
+        let store = MemoryDeviceStore::default();
+        let active = sample_device(DeviceStatus::Active);
+        let revoked = sample_device(DeviceStatus::Revoked);
+        store.put_device(&active).await.unwrap();
+        store.put_device(&revoked).await.unwrap();
+        assert_eq!(store.active_count().await.unwrap(), 1);
+        assert!(store.get_device(&active.device_id).await.unwrap().is_some());
+        assert!(store.remove_device(&active.device_id).await.unwrap());
+        assert!(!store.remove_device(&active.device_id).await.unwrap());
+        assert_eq!(store.active_count().await.unwrap(), 0);
+        assert_eq!(store.list_devices().await.unwrap().len(), 1);
+    }
+}
+
 /// In-memory pairing store.
 #[derive(Default)]
 pub struct MemoryPairingStore {

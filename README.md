@@ -22,17 +22,28 @@ MusicPlayer 集成说明见仓库根目录 [`docs/lan-sync-integration.md`](../d
 | `runtime`（feature） | HTTPS 服务/客户端、mDNS 注册/浏览、身份持久化 |
 | `ffi`（feature） | C ABI（`include/lan_sync.h`），供 C++ / 鸿蒙 NAPI |
 
-## Features
+## Features / 测试
 
 ```bash
-# 仅协议核心
+# 协议核心单元测试（不含 HTTP / FFI）
 cargo test
+
+# 完整单元测试（含 runtime HTTP 路由、客户端错误映射、FFI 字符串）
+# 注意：单独开 --features runtime 会因 forbid(unsafe_code) 编不过，请用 ffi
+cargo test --features ffi
 
 # 桌面 / 鸿蒙嵌入：运行时 + C ABI
 cargo build --release --features ffi
 # 或
 ../tools/build_lan_sync.sh
 ```
+
+近期重点覆盖：
+
+- 设备删除后的 `device/info` 预检与 `unknown device`、快照分页、`reset_required`
+- 非法 UTF-8 的 `lansync_alloc_string` lossy、吊销设备鉴权拒绝、HTTP 错误文案映射
+- **文件传输核心**（`FileTransferManager`）：上传/下载准备、分块加解密、缺块/SHA 不匹配、取消、过期、参数校验；chunk AEAD 异常（截断、错密钥、方向绑死）
+- HTTP：`/files/.../chunks` 仍为 stub 500；`/files/prepare` 尚未挂路由（测试锁定 404）
 
 ## 快速开始
 
