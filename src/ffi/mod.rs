@@ -486,6 +486,28 @@ pub extern "C" fn lansync_client_sync_once(
     }
 }
 
+/// Enqueue LocalChange JSON array into the client outbox. Returns enqueued count (>=0) or <0.
+#[no_mangle]
+pub extern "C" fn lansync_client_enqueue_changes(
+    handle: *mut LanSyncHandle,
+    changes_json: *const c_char,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let Ok(json) = cstr(changes_json) else {
+        set_last_error("invalid changes_json");
+        return -2;
+    };
+    match h {
+        LanSyncHandle::Client(c) => match c.enqueue_changes(json) {
+            Ok(n) => n as i32,
+            Err(e) => err_to_code(&e),
+        },
+        _ => -4,
+    }
+}
+
 /// Download one file into the host FileReceiver; optional summary JSON.
 #[no_mangle]
 pub extern "C" fn lansync_client_download_file(

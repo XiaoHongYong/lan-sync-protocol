@@ -16,7 +16,7 @@ pub mod server;
 pub use client::SyncClient;
 pub use config::{ProductConfig, MUSIC_PLAYER_PRODUCT};
 pub use identity_store::{load_or_create_device_identity, load_or_create_server_identity};
-pub use mdns::{browse_servers, register_server, MdnsRegistration};
+pub use mdns::{browse_servers, lan_iface_fingerprint, register_server, MdnsRegistration};
 pub use node_bridge::{HostNodeCallbacks, JsonHostNode};
 pub use server::SyncServer;
 

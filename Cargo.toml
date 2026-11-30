@@ -90,3 +90,14 @@ tokio = { version = "1", features = ["rt", "macros"] }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+# 宿主工程 Debug 时也不单独编 Rust debug：与 release 同配置，
+# 避免 target/debug 双份产物占磁盘，并加快切换 Debug/Release 时的复用。
+[profile.dev]
+opt-level = 3
+debug = false
+incremental = false
+overflow-checks = false
+lto = false
+codegen-units = 16
+strip = "debuginfo"

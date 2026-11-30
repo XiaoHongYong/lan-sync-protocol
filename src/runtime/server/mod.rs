@@ -10,7 +10,7 @@ use crate::file_transfer::FileTransferManager;
 use crate::pairing::PairingManager;
 use crate::runtime::config::ProductConfig;
 use crate::runtime::identity_store::load_or_create_server_identity;
-use crate::runtime::mdns::{register_server, MdnsRegistration};
+use crate::runtime::mdns::{lan_iface_fingerprint, register_server, MdnsRegistration};
 use crate::runtime::node_bridge::{HostNodeCallbacks, JsonHostNode};
 use crate::runtime::persist::{data_path, read_json};
 use crate::store::memory::{
@@ -22,8 +22,92 @@ use crate::sync::ServerSyncEngine;
 use crate::types::device::DeviceRecord;
 use parking_lot::Mutex;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
+
+/// 保持 mDNS 注册，并在网卡变化 / dns-sd 退出后自动重注册。
+struct MdnsKeeper {
+    registration: Mutex<Option<MdnsRegistration>>,
+    instance_name: String,
+    port: u16,
+    txt: MdnsTxt,
+    stop: AtomicBool,
+}
+
+impl MdnsKeeper {
+    fn refresh(&self, reason: &str) {
+        eprintln!(
+            "[lan-sync] mDNS refresh ({reason}) instance={} port={}",
+            self.instance_name, self.port
+        );
+        // 先丢掉旧注册，再新建，避免双份宣告。
+        {
+            let mut slot = self.registration.lock();
+            *slot = None;
+        }
+        match register_server(&self.instance_name, self.port, &self.txt, &[]) {
+            Ok(reg) => {
+                *self.registration.lock() = Some(reg);
+                eprintln!("[lan-sync] mDNS refresh ok");
+            }
+            Err(e) => {
+                tracing::warn!("lan-sync mDNS refresh failed: {e}");
+                eprintln!("[lan-sync] mDNS refresh failed: {e}");
+            }
+        }
+    }
+}
+
+fn spawn_mdns_watcher(keeper: Arc<MdnsKeeper>) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("lan-sync-mdns".into())
+        .spawn(move || {
+            let mut last_fp = lan_iface_fingerprint();
+            eprintln!("[lan-sync] mDNS watcher start ifaces={last_fp:?}");
+            loop {
+                for _ in 0..20 {
+                    if keeper.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if keeper.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                let dead = {
+                    let mut slot = keeper.registration.lock();
+                    match slot.as_mut() {
+                        Some(reg) => !reg.is_alive(),
+                        None => true,
+                    }
+                };
+                let fp = lan_iface_fingerprint();
+                // 换网中间态可能短暂无地址；等有局域网 IP 再注册，避免空宣告。
+                if fp.is_empty() {
+                    if dead {
+                        eprintln!("[lan-sync] mDNS dead but no LAN iface yet; wait");
+                    }
+                    continue;
+                }
+                if dead || fp != last_fp {
+                    let reason = if dead {
+                        "process-exited"
+                    } else {
+                        "iface-changed"
+                    };
+                    eprintln!(
+                        "[lan-sync] mDNS watcher trigger={reason} old={last_fp:?} new={fp:?}"
+                    );
+                    last_fp = fp;
+                    keeper.refresh(reason);
+                }
+            }
+        })
+        .expect("spawn lan-sync-mdns watcher")
+}
 
 /// Shared server state behind HTTP handlers.
 pub struct ServerState {
@@ -55,7 +139,8 @@ pub struct SyncServer {
     state: Arc<ServerState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
-    _mdns: Option<MdnsRegistration>,
+    mdns: Option<Arc<MdnsKeeper>>,
+    mdns_watcher: Option<std::thread::JoinHandle<()>>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -102,7 +187,8 @@ impl SyncServer {
             state,
             shutdown_tx: None,
             join: None,
-            _mdns: None,
+            mdns: None,
+            mdns_watcher: None,
             runtime: None,
         })
     }
@@ -127,8 +213,8 @@ impl SyncServer {
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>(),
         );
-        // mDNS 失败不应阻断 HTTPS（仍可用手动 IP 加入）。
-        let mdns = match register_server(
+        // mDNS 失败不应阻断 HTTPS（仍可用手动 IP 加入）；watcher 会在网卡就绪后重试。
+        let initial = match register_server(
             &self.state.config.display_name,
             self.state.config.port,
             &txt,
@@ -140,6 +226,14 @@ impl SyncServer {
                 None
             }
         };
+        let keeper = Arc::new(MdnsKeeper {
+            registration: Mutex::new(initial),
+            instance_name: self.state.config.display_name.clone(),
+            port: self.state.config.port,
+            txt,
+            stop: AtomicBool::new(false),
+        });
+        let watcher = spawn_mdns_watcher(keeper.clone());
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -166,13 +260,17 @@ impl SyncServer {
 
         self.shutdown_tx = Some(shutdown_tx);
         self.join = Some(join);
-        self._mdns = mdns;
+        self.mdns = Some(keeper);
+        self.mdns_watcher = Some(watcher);
         self.runtime = Some(rt);
         // 给 bind 一点时间；失败时 smoke / 日志能尽快暴露
         std::thread::sleep(std::time::Duration::from_millis(200));
         eprintln!(
             "[lan-sync] server start returned (mdns={}, port={})",
-            self._mdns.is_some(),
+            self.mdns
+                .as_ref()
+                .map(|k| k.registration.lock().is_some())
+                .unwrap_or(false),
             self.state.config.port
         );
         Ok(())
@@ -254,6 +352,12 @@ impl SyncServer {
 
     /// Stop the server.
     pub fn stop(&mut self) {
+        if let Some(keeper) = self.mdns.take() {
+            keeper.stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(watcher) = self.mdns_watcher.take() {
+            let _ = watcher.join();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -262,7 +366,6 @@ impl SyncServer {
                 let _ = rt.block_on(join);
             }
         }
-        self._mdns = None;
     }
 
     /// Shared state (for tests / advanced use).

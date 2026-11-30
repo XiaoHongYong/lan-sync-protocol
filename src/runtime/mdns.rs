@@ -21,6 +21,34 @@ pub struct MdnsRegistration {
     child: Option<std::process::Child>,
 }
 
+impl MdnsRegistration {
+    /// 广告进程/守护是否仍存活。false 时应重新 register。
+    pub fn is_alive(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            match self.child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(status)) => {
+                        eprintln!("[lan-sync] dns-sd -R exited: {status}");
+                        false
+                    }
+                    Err(e) => {
+                        eprintln!("[lan-sync] dns-sd try_wait error: {e}");
+                        false
+                    }
+                },
+                None => false,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // mdns-sd 无廉价存活探测；由网卡指纹变化触发重注册。
+            true
+        }
+    }
+}
+
 impl Drop for MdnsRegistration {
     fn drop(&mut self) {
         #[cfg(not(target_os = "macos"))]
@@ -35,6 +63,45 @@ impl Drop for MdnsRegistration {
             }
         }
     }
+}
+
+/// 当前可用于 LAN Sync 的 IPv4 列表指纹（排序后），用于检测 WiFi/VPN 切换。
+/// 跳过回环、链路本地与常见虚拟/VPN 网卡。
+pub fn lan_iface_fingerprint() -> Vec<String> {
+    lan_ipv4s()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect()
+}
+
+fn lan_ipv4s() -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.is_loopback())
+        .filter(|a| {
+            let n = a.name.to_ascii_lowercase();
+            !(n.starts_with("utun")
+                || n.starts_with("awdl")
+                || n.starts_with("llw")
+                || n.starts_with("bridge")
+                || n.starts_with("ap")
+                || n.starts_with("anpi")
+                || n.starts_with("tun")
+                || n.starts_with("tap")
+                || n.starts_with("wg")
+                || n.starts_with("ipsec")
+                || n.starts_with("ppp"))
+        })
+        .map(|a| a.ip())
+        .filter(|ip| match ip {
+            IpAddr::V4(v) => !v.is_link_local(),
+            IpAddr::V6(_) => false,
+        })
+        .collect();
+    ips.sort_by_key(|ip| ip.to_string());
+    ips.dedup();
+    ips
 }
 
 /// Register `_lansync._tcp` for the local server.
@@ -114,7 +181,7 @@ fn register_server_mdns_sd(
     let daemon = ServiceDaemon::new().map_err(|e| Error::Storage(format!("mdns: {e}")))?;
     let host = hostname_best_effort();
     let addrs: Vec<IpAddr> = if host_ips.is_empty() {
-        local_ipv4s()
+        lan_ipv4s()
     } else {
         host_ips.to_vec()
     };
@@ -308,7 +375,7 @@ fn hostname_best_effort() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            local_ipv4s()
+            lan_ipv4s()
                 .into_iter()
                 .next()
                 .map(|ip| ip.to_string())
@@ -334,30 +401,6 @@ fn hostname_best_effort() -> String {
         })
         .collect();
     format!("{sanitized}.local.")
-}
-
-#[cfg(not(target_os = "macos"))]
-fn local_ipv4s() -> Vec<IpAddr> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| !a.is_loopback())
-        .filter(|a| {
-            let n = a.name.to_ascii_lowercase();
-            // 跳过 VPN / 链路本地辅助网卡，避免把 10.x utun 等塞进 TXT/A 记录
-            !(n.starts_with("utun")
-                || n.starts_with("awdl")
-                || n.starts_with("llw")
-                || n.starts_with("bridge")
-                || n.starts_with("ap")
-                || n.starts_with("anpi"))
-        })
-        .map(|a| a.ip())
-        .filter(|ip| match ip {
-            IpAddr::V4(v) => !v.is_link_local(),
-            IpAddr::V6(_) => false,
-        })
-        .collect()
 }
 
 #[cfg(test)]

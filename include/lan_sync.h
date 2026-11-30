@@ -65,6 +65,8 @@ int lansync_client_add_manual(LanSyncHandle *handle, const char *host, uint16_t 
 int lansync_client_pair(LanSyncHandle *handle, const char *server_id, const char *passcode);
 int lansync_client_connect(LanSyncHandle *handle);
 int lansync_client_sync_once(LanSyncHandle *handle, char **out_json);
+/** Enqueue local changes JSON array into client outbox before sync_once. Returns count or <0. */
+int lansync_client_enqueue_changes(LanSyncHandle *handle, const char *changes_json);
 /** Download one file by file_id into host FileReceiver; out_json summary. */
 int lansync_client_download_file(LanSyncHandle *handle, const char *file_id, char **out_json);
 int lansync_client_pairing_status(LanSyncHandle *handle, char **out_json);

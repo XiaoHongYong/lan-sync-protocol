@@ -22,11 +22,12 @@ use crate::runtime::mdns::browse_servers;
 use crate::runtime::node_bridge::{HostNodeCallbacks, HostTx, JsonHostNode};
 use crate::runtime::persist::{data_path, read_json, write_json};
 use crate::store::memory::{MemoryCursorStore, MemoryOutboxStore, MemoryPairingStore};
-use crate::store::PairingStore;
+use crate::store::{OutboxStore, PairingStore};
 use crate::sync::{ClientSyncEngine, PushOutcome, SnapshotPageResponse, SyncStatus};
+use crate::types::change::LocalChange;
 use crate::types::device::PairingRecord;
 use crate::types::file::{FileStat, TransferDirection, TransferState};
-use crate::types::sync::PullResponse;
+use crate::types::sync::{OutboxEntry, OutboxStatus, PullResponse};
 use crate::util::now_ms;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -59,9 +60,15 @@ impl SyncClient {
         crate::runtime::ensure_rustls_crypto_provider();
         let identity = load_or_create_device_identity(&config.data_dir)?;
         let pairing_store = Arc::new(MemoryPairingStore::default());
-        if let Some(rec) =
+        if let Some(mut rec) =
             read_json::<PairingRecord>(&data_path(&config.data_dir, "pairing.json"))?
         {
+            // 历史文件可能含 last_host；加载即清除，后续连接只靠发现。
+            if rec.last_host.is_some() || rec.last_port.is_some() {
+                rec.last_host = None;
+                rec.last_port = None;
+                let _ = write_json(&data_path(&config.data_dir, "pairing.json"), &rec);
+            }
             let store = pairing_store.clone();
             futures::executor::block_on(async move { store.save_pairing(&rec).await })?;
         }
@@ -141,11 +148,10 @@ impl SyncClient {
         );
 
         let mut discovered = self.discovered.lock();
+        // 强制用本次 browse 结果覆盖同 sid（含地址），避免粘住换网前的旧 IP。
         for c in filtered {
             if let Some(existing) = discovered.iter_mut().find(|x| x.txt.sid == c.txt.sid) {
-                if existing.port == 0 && c.port > 0 {
-                    *existing = c;
-                }
+                *existing = c;
             } else {
                 discovered.push(c);
             }
@@ -300,8 +306,9 @@ impl SyncClient {
 
             let (mut record, new_identity) =
                 client_pair.on_approved(&metadata_b64, &mac_b64, &candidate.txt.tfp)?;
-            record.last_host = Some(host.clone());
-            record.last_port = Some(port);
+            // 不持久化地址：换 WiFi/VPN 后旧 IP 会误导连接；每次靠发现或手动加入。
+            record.last_host = None;
+            record.last_port = None;
 
             let complete = PairingIdRequest {
                 v: API_V,
@@ -324,50 +331,128 @@ impl SyncClient {
         })
     }
 
+    fn paired_candidate(&self, server_id: &ServerId) -> Option<ServerCandidate> {
+        self.discovered
+            .lock()
+            .iter()
+            .find(|c| c.txt.sid == *server_id)
+            .cloned()
+    }
+
+    fn connect_error_should_unpair(err: &Error) -> bool {
+        let msg = err.to_string().to_ascii_lowercase();
+        matches!(err.code(), Some(ErrorCode::DeviceRevoked))
+            || msg.contains("unknown device")
+            || msg.contains("device revoked")
+            || msg.contains("连接被拒绝")
+    }
+
     /// Establish an encrypted session with the paired server.
+    ///
+    /// 不使用 / 不写入持久化地址。缓存里没有候选或全部地址失败时，强制重新 browse。
     pub fn connect(&self) -> Result<()> {
         let pairing = self
             .runtime
             .block_on(async { self.pairing_store.load_pairing().await })?
             .ok_or_else(|| Error::InvalidState("not paired".into()))?;
 
-        let candidate = self
-            .discovered
-            .lock()
-            .iter()
-            .find(|c| c.txt.sid == pairing.server_id)
-            .cloned();
-
-        let (host, port) = if let Some(c) = candidate {
-            (
-                c.addresses
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| Error::protocol(ErrorCode::NotFound, "no address"))?,
-                c.port,
-            )
-        } else if let (Some(h), Some(p)) = (pairing.last_host.clone(), pairing.last_port) {
-            (h, p)
-        } else {
-            return Err(Error::InvalidState(
-                "paired server not discovered; call discover() or add_manual_server()".into(),
-            ));
-        };
-        let (host, port) = normalize_endpoint(&host, port)?;
-        let base = https_url(&host, port, "")?;
-        if pairing.last_host.as_deref() != Some(host.as_str()) || pairing.last_port != Some(port)
-        {
-            let mut rec = pairing.clone();
-            rec.last_host = Some(host.clone());
-            rec.last_port = Some(port);
-            self.runtime
-                .block_on(async { self.pairing_store.save_pairing(&rec).await })?;
-            write_json(&data_path(&self.config.data_dir, "pairing.json"), &rec)?;
+        // 旧 pairing.json 可能带 last_host；读入后清掉，避免再次落盘误导。
+        if pairing.last_host.is_some() || pairing.last_port.is_some() {
+            let mut cleaned = pairing.clone();
+            cleaned.last_host = None;
+            cleaned.last_port = None;
+            let _ = self
+                .runtime
+                .block_on(async { self.pairing_store.save_pairing(&cleaned).await });
+            let _ = write_json(
+                &data_path(&self.config.data_dir, "pairing.json"),
+                &cleaned,
+            );
         }
+
+        let mut candidate = self.paired_candidate(&pairing.server_id);
+        if candidate.is_none() {
+            eprintln!("[lan-sync] connect: no cached candidate, browse");
+            let _ = self.discover(3500);
+            candidate = self.paired_candidate(&pairing.server_id);
+        }
+
+        let mut last_err = None;
+        if let Some(c) = candidate {
+            match self.connect_via_candidate(&pairing, &c) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if Self::connect_error_should_unpair(&e) {
+                        eprintln!("[lan-sync] connect failed: {e}");
+                        let _ = self.unpair();
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        // 发现失败或地址全挂：强制再 browse 一轮，不回退到任何持久化 IP。
+        eprintln!("[lan-sync] connect: force re-browse after miss/failure");
+        let _ = self.discover(4500);
+        if let Some(c) = self.paired_candidate(&pairing.server_id) {
+            match self.connect_via_candidate(&pairing, &c) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    eprintln!("[lan-sync] connect failed: {e}");
+                    if Self::connect_error_should_unpair(&e) {
+                        let _ = self.unpair();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let err = last_err.unwrap_or_else(|| {
+            Error::InvalidState(
+                "paired server not discovered; call discover() or add_manual_server()".into(),
+            )
+        });
+        eprintln!("[lan-sync] connect failed: {err}");
+        Err(err)
+    }
+
+    fn connect_via_candidate(&self, pairing: &PairingRecord, candidate: &ServerCandidate) -> Result<()> {
+        if candidate.addresses.is_empty() {
+            return Err(Error::protocol(ErrorCode::NotFound, "no address"));
+        }
+        let mut last_err = None;
+        for addr in &candidate.addresses {
+            eprintln!(
+                "[lan-sync] connect try host={} port={}",
+                addr, candidate.port
+            );
+            match self.connect_to_endpoint(pairing, addr, candidate.port) {
+                Ok(()) => {
+                    eprintln!("[lan-sync] connect ok host={addr}");
+                    return Ok(());
+                }
+                Err(e) => {
+                    if Self::connect_error_should_unpair(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("[lan-sync] connect host={addr} failed: {e}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            Error::protocol(ErrorCode::NotFound, "no reachable address")
+        }))
+    }
+
+    fn connect_to_endpoint(&self, pairing: &PairingRecord, host: &str, port: u16) -> Result<()> {
+        let (host, port) = normalize_endpoint(host, port)?;
+        let base = https_url(&host, port, "")?;
         let auth_url = format!("{}{}", base, paths::DEVICE_AUTH);
         let confirm_url = format!("{}{}", base, paths::DEVICE_AUTH_CONFIRM);
         eprintln!("[lan-sync] connect begin url={auth_url}");
-        let result: Result<()> = self.runtime.block_on(async {
+        self.runtime.block_on(async {
             // 鸿蒙上 reqwest 全局 timeout 偶发不生效；外层再加 tokio timeout 保底。
             match tokio::time::timeout(Duration::from_secs(8), async {
                 let http = bootstrap_http()?;
@@ -479,22 +564,7 @@ impl SyncClient {
                     "连接超时：无法完成身份验证（请确认与电脑在同一局域网）".into(),
                 )),
             }
-        });
-        if let Err(ref e) = result {
-            eprintln!("[lan-sync] connect failed: {e}");
-            // 仅在设备确已失效时清配对；unknown session 等瞬时错误保留 pairing.json。
-            let msg = e.to_string().to_ascii_lowercase();
-            let should_unpair = matches!(e.code(), Some(ErrorCode::DeviceRevoked))
-                || msg.contains("unknown device")
-                || msg.contains("device revoked")
-                || msg.contains("连接被拒绝");
-            if should_unpair {
-                let _ = self.unpair();
-            }
-        } else {
-            eprintln!("[lan-sync] connect ok");
-        }
-        result
+        })
     }
 
     /// JSON of persisted pairing (`{}` if none). Used by the HarmonyOS UI after restart.
@@ -506,11 +576,30 @@ impl SyncClient {
             Some(r) => Ok(serde_json::to_string(&serde_json::json!({
                 "server_id": r.server_id,
                 "server_name": r.server_name,
-                "last_host": r.last_host,
-                "last_port": r.last_port,
             }))?),
             None => Ok("{}".into()),
         }
+    }
+
+    /// Enqueue local changes into the in-memory outbox (JSON array of LocalChange).
+    /// Host should persist durable outbox separately and flush here before `sync_once`.
+    pub fn enqueue_changes(&self, changes_json: &str) -> Result<usize> {
+        let changes: Vec<LocalChange> = serde_json::from_str(changes_json)
+            .map_err(|e| Error::protocol(ErrorCode::BadRequest, e.to_string()))?;
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let outbox = self.outbox.clone();
+        self.runtime.block_on(async {
+            for change in &changes {
+                let entry = OutboxEntry {
+                    change: change.clone(),
+                    status: OutboxStatus::Pending,
+                };
+                outbox.put(&entry).await?;
+            }
+            Ok(changes.len())
+        })
     }
 
     /// Run one sync cycle: status → optional snapshot → push → pull → ack.
@@ -569,10 +658,15 @@ impl SyncClient {
             }
 
             let pending = engine.pending_push(500).await?;
+            let pending_count = pending.len();
+            let mut pushed_accepted = 0usize;
+            let mut pushed_rejected = 0usize;
             if !pending.is_empty() {
                 let push_req = SyncPushRequest { changes: pending };
                 let outcome: PushOutcome =
                     sealed_roundtrip(&mut cs, "POST", paths::SYNC_PUSH, &push_req).await?;
+                pushed_accepted = outcome.accepted.len();
+                pushed_rejected = outcome.rejected.len() + outcome.conflicts.len();
                 engine.apply_push_outcome(&outcome).await?;
             }
 
@@ -595,6 +689,9 @@ impl SyncClient {
                 "latest_sequence": status.latest_sequence,
                 "last_applied": engine.last_applied().await?,
                 "pulled": pull.changes.len(),
+                "pushed": pending_count,
+                "pushed_accepted": pushed_accepted,
+                "pushed_rejected": pushed_rejected,
                 "server_time": now_ms(),
             })
             .to_string())

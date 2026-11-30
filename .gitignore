@@ -8,3 +8,4 @@ Cargo.lock
 *.swp
 *.swo
 ohos/entry/oh_modules/liblansync.so
+commit.sh

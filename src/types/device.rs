@@ -57,10 +57,10 @@ pub struct PairingRecord {
     pub paired_at: i64,
     /// Protocol version at pairing time.
     pub protocol_version: u16,
-    /// Last known HTTPS host (IP or name). Used when mDNS cache is empty after restart.
+    /// Legacy field; no longer written or used for connect (kept for old JSON deserialize).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_host: Option<String>,
-    /// Last known HTTPS port.
+    /// Legacy field; no longer written or used for connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_port: Option<u16>,
 }
