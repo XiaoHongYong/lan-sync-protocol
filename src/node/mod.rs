@@ -69,11 +69,23 @@ pub trait FileProvider: Send + Sync {
     async fn read_chunk(&self, file_id: &str, chunk_index: u32) -> Result<Vec<u8>>;
 }
 
+/// Outcome of [`FileReceiver::begin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvBegin {
+    /// Host is ready to receive chunks.
+    Continue,
+    /// Host already has content matching `meta.sha256`; skip chunk transfer.
+    Skipped,
+}
+
 /// File content receiver.
 #[async_trait]
 pub trait FileReceiver: Send + Sync {
     /// Begin receiving a file.
-    async fn begin(&self, meta: &FileStat) -> Result<()>;
+    ///
+    /// Return [`RecvBegin::Skipped`] when local content with the same sha256
+    /// already exists so the client can cancel the transfer without downloading.
+    async fn begin(&self, meta: &FileStat) -> Result<RecvBegin>;
 
     /// Write one plaintext chunk.
     async fn write_chunk(&self, file_id: &str, chunk_index: u32, data: &[u8]) -> Result<()>;

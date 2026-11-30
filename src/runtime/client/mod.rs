@@ -1,10 +1,10 @@
 //! Sync client runtime: discovery, pairing, auth, sync cycle.
 
 use crate::api::{
-    paths, DeviceAuthConfirmRequest, DeviceAuthRequest, DeviceAuthResponse, FileCompleteRequest,
-    FileCompleteResponse, FilePrepareDownloadResponse, FilePrepareRequest, PairingConfirmRequest,
-    PairingIdRequest, PairingJoinRequest, PairingJoinResponse, SyncPullRequest, SyncPushRequest,
-    SyncSnapshotRequest, SyncStatusRequest, API_V,
+    paths, DeviceAuthConfirmRequest, DeviceAuthRequest, DeviceAuthResponse, FileCancelResponse,
+    FileCompleteRequest, FileCompleteResponse, FilePrepareDownloadResponse, FilePrepareRequest,
+    PairingConfirmRequest, PairingIdRequest, PairingJoinRequest, PairingJoinResponse,
+    SyncPullRequest, SyncPushRequest, SyncSnapshotRequest, SyncStatusRequest, API_V,
 };
 use crate::auth::{ClientAuth, Session};
 use crate::constants::KEY_LEN;
@@ -14,7 +14,7 @@ use crate::crypto::identity::DeviceIdentity;
 use crate::discovery::{filter_paired, filter_unpaired, CandidateFilter, ServerCandidate, ServerInfo};
 use crate::error::{Error, ErrorCode, Result};
 use crate::ids::ServerId;
-use crate::node::{ContentProvider, FileReceiver};
+use crate::node::{ContentProvider, FileReceiver, RecvBegin};
 use crate::pairing::ClientPairing;
 use crate::runtime::config::ProductConfig;
 use crate::runtime::identity_store::load_or_create_device_identity;
@@ -370,12 +370,24 @@ impl SyncClient {
             );
         }
 
-        let mut candidate = self.paired_candidate(&pairing.server_id);
-        if candidate.is_none() {
-            eprintln!("[lan-sync] connect: no cached candidate, browse");
-            let _ = self.discover(3500);
-            candidate = self.paired_candidate(&pairing.server_id);
-        }
+        // 鸿蒙：第三方进程绑 5353 基本无效，必须靠 ArkTS NetworkKit browse + addManual。
+        // 这里再跑 mdns-sd browse 只会空耗/卡住，拖过上层 UI 超时。
+        let candidate = {
+            let mut c = self.paired_candidate(&pairing.server_id);
+            #[cfg(not(target_env = "ohos"))]
+            if c.is_none() {
+                eprintln!("[lan-sync] connect: no cached candidate, browse");
+                let _ = self.discover(3500);
+                c = self.paired_candidate(&pairing.server_id);
+            }
+            #[cfg(target_env = "ohos")]
+            if c.is_none() {
+                eprintln!(
+                    "[lan-sync] connect: no cached candidate on ohos (skip mdns-sd; need addManual)"
+                );
+            }
+            c
+        };
 
         let mut last_err = None;
         if let Some(c) = candidate {
@@ -392,18 +404,21 @@ impl SyncClient {
             }
         }
 
-        // 发现失败或地址全挂：强制再 browse 一轮，不回退到任何持久化 IP。
-        eprintln!("[lan-sync] connect: force re-browse after miss/failure");
-        let _ = self.discover(4500);
-        if let Some(c) = self.paired_candidate(&pairing.server_id) {
-            match self.connect_via_candidate(&pairing, &c) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    eprintln!("[lan-sync] connect failed: {e}");
-                    if Self::connect_error_should_unpair(&e) {
-                        let _ = self.unpair();
+        // 发现失败或地址全挂：桌面端再 browse；鸿蒙跳过 mdns-sd。
+        #[cfg(not(target_env = "ohos"))]
+        {
+            eprintln!("[lan-sync] connect: force re-browse after miss/failure");
+            let _ = self.discover(4500);
+            if let Some(c) = self.paired_candidate(&pairing.server_id) {
+                match self.connect_via_candidate(&pairing, &c) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        eprintln!("[lan-sync] connect failed: {e}");
+                        if Self::connect_error_should_unpair(&e) {
+                            let _ = self.unpair();
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
             }
         }
@@ -739,7 +754,25 @@ impl SyncClient {
                 chunk_size: prep.chunk_size,
                 total_chunks: prep.total_chunks,
             };
-            self.node.begin(&meta).await?;
+            // prepare 已在服务端算出 sha256；若本地已有相同内容则取消传输，避免重复拉块。
+            match self.node.begin(&meta).await? {
+                RecvBegin::Skipped => {
+                    let cancel_path = paths::files_cancel(prep.transfer_id.as_str());
+                    let _cancelled: Result<FileCancelResponse> =
+                        sealed_roundtrip(&mut cs, "POST", &cancel_path, &serde_json::json!({}))
+                            .await;
+                    return Ok(serde_json::json!({
+                        "file_id": file_id,
+                        "size": prep.size,
+                        "sha256": prep.sha256,
+                        "total_chunks": prep.total_chunks,
+                        "chunk_size": prep.chunk_size,
+                        "reused": true,
+                    })
+                    .to_string());
+                }
+                RecvBegin::Continue => {}
+            }
 
             let s2c = *cs.session.s2c_key();
             let key = derive_transfer_key(&s2c, &prep.transfer_id)?;

@@ -51,7 +51,14 @@ impl<S: TransferStore> FileTransferManager<S> {
             chunk_size,
             total_chunks,
         };
-        receiver.begin(&meta).await?;
+        match receiver.begin(&meta).await? {
+            crate::node::RecvBegin::Continue => {}
+            crate::node::RecvBegin::Skipped => {
+                return Err(Error::Node(
+                    "FileReceiver skipped begin during upload prepare".into(),
+                ));
+            }
+        }
 
         let record = TransferRecord {
             transfer_id: TransferId::generate(),
@@ -340,14 +347,14 @@ mod tests {
 
     #[async_trait]
     impl FileReceiver for MemFiles {
-        async fn begin(&self, meta: &FileStat) -> Result<()> {
+        async fn begin(&self, meta: &FileStat) -> Result<crate::node::RecvBegin> {
             self.begun.lock().unwrap().push(meta.file_id.clone());
             self.blobs
                 .lock()
                 .unwrap()
                 .entry(meta.file_id.clone())
                 .or_default();
-            Ok(())
+            Ok(crate::node::RecvBegin::Continue)
         }
 
         async fn write_chunk(&self, file_id: &str, chunk_index: u32, data: &[u8]) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Host-language node callbacks bridged into Rust traits via JSON.
 
 use crate::error::{Error, Result};
-use crate::node::{ContentProvider, ContentReceiver, FileProvider, FileReceiver};
+use crate::node::{ContentProvider, ContentReceiver, FileProvider, FileReceiver, RecvBegin};
 use crate::types::change::{Change, Entity};
 use crate::types::file::FileStat;
 use crate::types::sync::{
@@ -74,6 +74,8 @@ pub struct HostNodeCallbacks {
         ) -> i32,
     >,
     /// Begin receiving a file (FileStat JSON).
+    /// Return 0 to receive chunks, 1 if local content already matches sha256 (skip transfer),
+    /// or <0 on error.
     pub file_begin: Option<
         unsafe extern "C" fn(userdata: *mut c_void, meta_json: *const c_char) -> i32,
     >,
@@ -310,17 +312,18 @@ impl FileProvider for JsonHostNode {
 
 #[async_trait]
 impl FileReceiver for JsonHostNode {
-    async fn begin(&self, meta: &FileStat) -> Result<()> {
+    async fn begin(&self, meta: &FileStat) -> Result<RecvBegin> {
         let Some(f) = self.cb.file_begin else {
-            return Ok(());
+            return Ok(RecvBegin::Continue);
         };
         let json = serde_json::to_string(meta)?;
         let c = std::ffi::CString::new(json).map_err(|e| Error::Node(e.to_string()))?;
         let rc = unsafe { f(self.cb.userdata, c.as_ptr()) };
-        if rc != 0 {
-            return Err(Error::Node(format!("file_begin failed: {rc}")));
+        match rc {
+            0 => Ok(RecvBegin::Continue),
+            1 => Ok(RecvBegin::Skipped),
+            _ => Err(Error::Node(format!("file_begin failed: {rc}"))),
         }
-        Ok(())
     }
 
     async fn write_chunk(&self, file_id: &str, chunk_index: u32, data: &[u8]) -> Result<()> {

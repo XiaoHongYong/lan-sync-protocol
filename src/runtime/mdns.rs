@@ -8,6 +8,10 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use mdns_sd::ServiceInfo;
 use std::collections::HashMap;
 use std::net::IpAddr;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Keep the mDNS advertisement alive while this guard is held.
@@ -19,6 +23,11 @@ pub struct MdnsRegistration {
     /// macOS：走系统 `dns-sd -R`（Bonjour/mDNSResponder），自建 mdns-sd 绑 5353 时局域网设备看不到。
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
+    /// macOS：额外周期组播完整记录。鸿蒙 mdnsmanager 经常发不出查询，只靠被动收宣告才能发现。
+    #[cfg(target_os = "macos")]
+    announce_stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    announce_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MdnsRegistration {
@@ -26,7 +35,7 @@ impl MdnsRegistration {
     pub fn is_alive(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            match self.child.as_mut() {
+            let child_ok = match self.child.as_mut() {
                 Some(child) => match child.try_wait() {
                     Ok(None) => true,
                     Ok(Some(status)) => {
@@ -39,7 +48,13 @@ impl MdnsRegistration {
                     }
                 },
                 None => false,
-            }
+            };
+            let announce_ok = self
+                .announce_thread
+                .as_ref()
+                .map(|t| !t.is_finished())
+                .unwrap_or(false);
+            child_ok && announce_ok
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -57,9 +72,13 @@ impl Drop for MdnsRegistration {
         }
         #[cfg(target_os = "macos")]
         {
+            self.announce_stop.store(true, Ordering::SeqCst);
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
+            }
+            if let Some(handle) = self.announce_thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -123,8 +142,7 @@ pub fn register_server(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = host_ips; // Bonjour 自行选网卡
-        return register_server_macos(&instance, port, &properties);
+        return register_server_macos(&instance, port, &properties, host_ips);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -138,6 +156,7 @@ fn register_server_macos(
     instance: &str,
     port: u16,
     properties: &HashMap<String, String>,
+    host_ips: &[IpAddr],
 ) -> Result<MdnsRegistration> {
     // dns-sd -R name type domain port [key=value ...]
     let mut cmd = std::process::Command::new("dns-sd");
@@ -165,10 +184,199 @@ fn register_server_macos(
     let fullname = format!("{instance}._lansync._tcp.local.");
     // 给 Bonjour 一点时间宣布
     std::thread::sleep(Duration::from_millis(300));
-    eprintln!("[lan-sync] mDNS registered (Bonjour) fullname={fullname} port={port}");
+
+    let ipv4s: Vec<std::net::Ipv4Addr> = {
+        let from_arg: Vec<std::net::Ipv4Addr> = host_ips
+            .iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v) => Some(*v),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        if from_arg.is_empty() {
+            lan_ipv4s()
+                .into_iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v) => Some(v),
+                    IpAddr::V6(_) => None,
+                })
+                .collect()
+        } else {
+            from_arg
+        }
+    };
+
+    let announce_stop = Arc::new(AtomicBool::new(false));
+    let announce_thread = spawn_macos_announce_loop(
+        instance.to_string(),
+        port,
+        properties.clone(),
+        ipv4s.clone(),
+        announce_stop.clone(),
+    );
+
+    eprintln!(
+        "[lan-sync] mDNS registered (Bonjour+announce) fullname={fullname} port={port} ips={ipv4s:?}"
+    );
     Ok(MdnsRegistration {
         child: Some(child),
+        announce_stop,
+        announce_thread: Some(announce_thread),
     })
+}
+
+/// 周期向 224.0.0.251:5353 组播完整 PTR/SRV/TXT/A。
+/// 鸿蒙 NetworkKit 发现常收不到对 dns-sd 查询的应答，但能解析这类主动宣告。
+#[cfg(target_os = "macos")]
+fn spawn_macos_announce_loop(
+    instance: String,
+    port: u16,
+    properties: HashMap<String, String>,
+    ips: Vec<std::net::Ipv4Addr>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("lan-sync-mdns-announce".into())
+        .spawn(move || {
+            if ips.is_empty() {
+                eprintln!("[lan-sync] mDNS announce skipped: no LAN IPv4");
+                return;
+            }
+            let pkt = match build_mdns_announce_packet(&instance, port, &properties, &ips) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[lan-sync] mDNS announce packet build failed: {e}");
+                    return;
+                }
+            };
+            // 按网卡 IP bind，保证组播从对应接口出去（不必依赖 set_multicast_if）。
+            let mut socks: Vec<(std::net::Ipv4Addr, std::net::UdpSocket)> = Vec::new();
+            for ip in &ips {
+                match std::net::UdpSocket::bind(std::net::SocketAddr::from((*ip, 0))) {
+                    Ok(s) => {
+                        let _ = s.set_multicast_ttl_v4(255);
+                        socks.push((*ip, s));
+                    }
+                    Err(e) => {
+                        eprintln!("[lan-sync] mDNS announce bind {ip} failed: {e}");
+                    }
+                }
+            }
+            if socks.is_empty() {
+                eprintln!("[lan-sync] mDNS announce aborted: no usable sockets");
+                return;
+            }
+            eprintln!(
+                "[lan-sync] mDNS announce loop start instance={instance} port={port} ips={ips:?}"
+            );
+            let mut tick: u64 = 0;
+            while !stop.load(Ordering::SeqCst) {
+                for (ip, sock) in &socks {
+                    if let Err(e) = sock.send_to(&pkt, "224.0.0.251:5353") {
+                        if tick % 20 == 0 {
+                            eprintln!("[lan-sync] mDNS announce send via {ip} failed: {e}");
+                        }
+                    }
+                }
+                tick = tick.wrapping_add(1);
+                // ~1.5s 一轮，兼顾发现延迟与流量
+                for _ in 0..15 {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            eprintln!("[lan-sync] mDNS announce loop stop");
+        })
+        .expect("spawn mDNS announce thread")
+}
+
+#[cfg(target_os = "macos")]
+fn encode_dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for lab in name.trim_matches('.').split('.') {
+        let bytes = lab.as_bytes();
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn append_rr(buf: &mut Vec<u8>, name: &str, rtype: u16, ttl: u32, rdata: &[u8]) {
+    buf.extend_from_slice(&encode_dns_name(name));
+    // class = IN | cache-flush (0x8001)
+    buf.extend_from_slice(&rtype.to_be_bytes());
+    buf.extend_from_slice(&0x8001u16.to_be_bytes());
+    buf.extend_from_slice(&ttl.to_be_bytes());
+    buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    buf.extend_from_slice(rdata);
+}
+
+#[cfg(target_os = "macos")]
+fn build_mdns_announce_packet(
+    instance: &str,
+    port: u16,
+    properties: &HashMap<String, String>,
+    ips: &[std::net::Ipv4Addr],
+) -> std::result::Result<Vec<u8>, String> {
+    if ips.is_empty() {
+        return Err("no ips".into());
+    }
+    let service = "_lansync._tcp.local";
+    let full_instance = format!("{instance}._lansync._tcp.local");
+    // 稳定短主机名，避免依赖本机 Bonjour 主机名解析。
+    let host = format!("lan-sync-{}.local", ips[0].octets().iter().map(|b| format!("{b:02x}")).collect::<String>());
+
+    let mut answers: Vec<u8> = Vec::new();
+    // PTR
+    append_rr(
+        &mut answers,
+        service,
+        12,
+        120,
+        &encode_dns_name(&full_instance),
+    );
+    // SRV priority=0 weight=0
+    let mut srv = Vec::new();
+    srv.extend_from_slice(&0u16.to_be_bytes());
+    srv.extend_from_slice(&0u16.to_be_bytes());
+    srv.extend_from_slice(&port.to_be_bytes());
+    srv.extend_from_slice(&encode_dns_name(&host));
+    append_rr(&mut answers, &full_instance, 33, 120, &srv);
+    // TXT
+    let mut txt = Vec::new();
+    let mut keys: Vec<&String> = properties.keys().collect();
+    keys.sort();
+    for k in keys {
+        let Some(v) = properties.get(k) else { continue };
+        let pair = format!("{k}={v}");
+        let bytes = pair.as_bytes();
+        if bytes.len() > 255 {
+            return Err(format!("TXT too long: {k}"));
+        }
+        txt.push(bytes.len() as u8);
+        txt.extend_from_slice(bytes);
+    }
+    append_rr(&mut answers, &full_instance, 16, 120, &txt);
+    // A（每个局域网 IPv4 一条）
+    for ip in ips {
+        append_rr(&mut answers, &host, 1, 120, &ip.octets());
+    }
+
+    let ancount = 3u16 + ips.len() as u16;
+    let mut pkt = Vec::with_capacity(12 + answers.len());
+    // id=0, flags=0x8400 (response + authoritative), qd=0, an=..., ns=0, ar=0
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&ancount.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&answers);
+    Ok(pkt)
 }
 
 #[cfg(not(target_os = "macos"))]

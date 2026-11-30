@@ -29,6 +29,7 @@ typedef struct HostNodeCallbacks {
     int (*file_stat)(void *userdata, const char *file_id, char **out_json);
     int (*file_read_chunk)(void *userdata, const char *file_id, uint32_t chunk_index,
                            uint8_t **out_buf, size_t *out_len);
+    /** 0=继续收分块；1=本地已有相同 sha256，跳过传输；<0=失败。 */
     int (*file_begin)(void *userdata, const char *meta_json);
     int (*file_write_chunk)(void *userdata, const char *file_id, uint32_t chunk_index,
                             const uint8_t *data, size_t len);
