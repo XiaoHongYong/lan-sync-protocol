@@ -20,6 +20,8 @@ pub trait DeviceStore: Send + Sync {
     async fn list_devices(&self) -> Result<Vec<DeviceRecord>>;
     /// Count active devices.
     async fn active_count(&self) -> Result<usize>;
+    /// Remove a device record (delete / unpair from server).
+    async fn remove_device(&self, device_id: &DeviceId) -> Result<bool>;
 }
 
 /// Client pairing credential store.

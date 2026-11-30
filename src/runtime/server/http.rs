@@ -16,12 +16,13 @@ use crate::runtime::node_bridge::HostTx;
 use crate::runtime::persist::{data_path, write_json};
 use crate::store::DeviceStore;
 use crate::util::now_ms;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
+use serde::Deserialize;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,6 +51,8 @@ pub async fn serve(
         .route(paths::PAIRING_CANCEL, post(pairing_cancel))
         .route(paths::DEVICE_AUTH, post(device_auth))
         .route(paths::DEVICE_AUTH_CONFIRM, post(device_auth_confirm))
+        // 鸿蒙客户端上 POST /device/auth 偶发挂死；用 GET 预检「设备是否仍在库中」。
+        .route(paths::DEVICE_INFO, get(device_info))
         .route(paths::DEVICE_HEARTBEAT, post(device_heartbeat))
         .route(paths::SYNC_STATUS, post(sync_status))
         .route(paths::SYNC_SNAPSHOT, post(sync_snapshot))
@@ -171,6 +174,27 @@ async fn pairing_cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize)]
+struct DeviceInfoQuery {
+    device_id: String,
+}
+
+/// 未认证的设备存在性检查：存在 → 204；已删除 → 401 `unknown device`。
+async fn device_info(
+    State(state): State<AppState>,
+    Query(q): Query<DeviceInfoQuery>,
+) -> Result<StatusCode, ApiError> {
+    let id = crate::ids::DeviceId::parse(&q.device_id)
+        .map_err(|_| Error::protocol(ErrorCode::BadRequest, "invalid device_id"))?;
+    match state.devices.get_device(&id).await? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError(Error::protocol(
+            ErrorCode::Unauthenticated,
+            "unknown device",
+        ))),
+    }
+}
+
 async fn device_auth(
     State(state): State<AppState>,
     Json(req): Json<DeviceAuthRequest>,
@@ -263,7 +287,17 @@ async fn sync_snapshot(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let (sid, plain) = open_envelope(&state, "POST", paths::SYNC_SNAPSHOT, &headers, &body)?;
-    let req: SyncSnapshotRequest = serde_json::from_slice(&plain)?;
+    let req: SyncSnapshotRequest = serde_json::from_slice(&plain).map_err(|e| {
+        eprintln!("[lan-sync] sync/snapshot bad request json: {e}");
+        ApiError(Error::Serde(e))
+    })?;
+    eprintln!(
+        "[lan-sync] sync/snapshot begin id={:?} cols={:?} cursor={:?} limit={}",
+        req.snapshot_id,
+        req.collections,
+        req.cursor,
+        req.limit
+    );
     let mut tx = HostTx::default();
     let page = state
         .sync
@@ -274,8 +308,21 @@ async fn sync_snapshot(
             req.limit,
             &mut tx,
         )
-        .await?;
-    seal_json(&state, &sid, "POST", paths::SYNC_SNAPSHOT, &page)
+        .await
+        .map_err(|e| {
+            eprintln!("[lan-sync] sync/snapshot failed: {e}");
+            ApiError(e)
+        })?;
+    eprintln!(
+        "[lan-sync] sync/snapshot ok items={} done={} next={:?}",
+        page.items.len(),
+        page.done,
+        page.next_cursor
+    );
+    seal_json(&state, &sid, "POST", paths::SYNC_SNAPSHOT, &page).map_err(|e| {
+        eprintln!("[lan-sync] sync/snapshot seal failed: {}", e.0);
+        e
+    })
 }
 
 async fn sync_pull(

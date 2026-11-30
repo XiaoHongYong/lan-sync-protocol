@@ -199,7 +199,12 @@ impl ContentProvider for JsonHostNode {
             return Err(Error::Node(format!("read_snapshot failed: {rc}")));
         }
         let json = Self::take_cstr(out)?;
-        serde_json::from_str(&json).map_err(|e| Error::Node(e.to_string()))
+        serde_json::from_str(&json).map_err(|e| {
+            let preview: String = json.chars().take(240).collect();
+            Error::Node(format!(
+                "read_snapshot json for `{collection}`: {e}; preview={preview}"
+            ))
+        })
     }
 }
 

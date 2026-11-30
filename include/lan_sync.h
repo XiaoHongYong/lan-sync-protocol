@@ -51,6 +51,10 @@ int lansync_server_create_pairing(LanSyncHandle *handle, char **out_json);
 int lansync_server_approve_pairing(LanSyncHandle *handle);
 int lansync_server_reject_pairing(LanSyncHandle *handle);
 int lansync_server_list_devices(LanSyncHandle *handle, char **out_json);
+int lansync_server_pairing_status(LanSyncHandle *handle, char **out_json);
+int lansync_server_cancel_pairing(LanSyncHandle *handle);
+/** Returns 0 removed, 1 not found, <0 error. */
+int lansync_server_revoke_device(LanSyncHandle *handle, const char *device_id);
 int lansync_server_stop(LanSyncHandle *handle);
 
 LanSyncHandle *lansync_client_create(const char *data_dir, const char *display_name,

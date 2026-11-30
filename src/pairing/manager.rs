@@ -164,6 +164,36 @@ impl PairingManager {
         })
     }
 
+    /// Local admin view of the active pairing session (for desktop UI polling).
+    pub fn admin_status(&mut self) -> AdminPairingStatus {
+        let now = now_ms();
+        let Some(session) = self.session.as_mut() else {
+            return AdminPairingStatus {
+                active: false,
+                pairing_id: None,
+                state: "idle".into(),
+                passcode: None,
+                client: None,
+            };
+        };
+        session.expire_if_needed(now);
+        AdminPairingStatus {
+            active: !session.state.is_terminal(),
+            pairing_id: Some(session.pairing_id.as_str().to_string()),
+            state: session.state.status_wire().to_string(),
+            passcode: if matches!(session.state, PairingState::Created | PairingState::Exchanged) {
+                Some(session.passcode.clone())
+            } else {
+                None
+            },
+            client: session.client_metadata.as_ref().map(|m| AdminPairingClient {
+                device_id: m.device_id.as_str().to_string(),
+                device_name: m.device_name.clone(),
+                device_type: m.device_type.clone(),
+            }),
+        }
+    }
+
     /// Handle `POST /pairing/join`.
     pub fn join(&mut self, client_share_b64: &str) -> Result<(PairingId, String)> {
         let now = now_ms();
@@ -519,6 +549,32 @@ fn device_record_from_meta(meta: &ClientPairingMetadata, now: i64) -> DeviceReco
         last_sync_at: now,
         status: DeviceStatus::Active,
     }
+}
+
+/// Local admin pairing status for UI polling.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdminPairingStatus {
+    /// Whether a non-terminal session exists.
+    pub active: bool,
+    /// Pairing id if any.
+    pub pairing_id: Option<String>,
+    /// Wire state (`idle` / `pending` / `pending_approval` / …).
+    pub state: String,
+    /// Passcode while waiting for join (local UI only).
+    pub passcode: Option<String>,
+    /// Verified client metadata when available.
+    pub client: Option<AdminPairingClient>,
+}
+
+/// Verified client summary for admin UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdminPairingClient {
+    /// Device id.
+    pub device_id: String,
+    /// Display name.
+    pub device_name: String,
+    /// Platform / type.
+    pub device_type: String,
 }
 
 /// Result returned to local UI after approval.

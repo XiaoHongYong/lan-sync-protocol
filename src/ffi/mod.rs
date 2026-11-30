@@ -60,15 +60,17 @@ fn set_out_string(out: *mut *mut c_char, s: &str) -> i32 {
 }
 
 /// Allocate a C string (NUL-terminated). Free with [`lansync_free`].
+///
+/// 媒体标签常有非 UTF-8 字节；严格校验会让快照整页失败（鸿蒙端表现为 500）。
+/// 非法序列按 lossy 替换为 U+FFFD，保证仍能返回可用 JSON。
 #[no_mangle]
 pub extern "C" fn lansync_alloc_string(s: *const c_char) -> *mut c_char {
     if s.is_null() {
         return ptr::null_mut();
     }
-    let Ok(cstr) = (unsafe { CStr::from_ptr(s) }.to_str()) else {
-        return ptr::null_mut();
-    };
-    alloc_cstring(cstr)
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let owned = String::from_utf8_lossy(bytes);
+    alloc_cstring(owned.as_ref())
 }
 
 /// Allocate a byte buffer copy. Free with [`lansync_free_bytes`].
@@ -218,6 +220,67 @@ pub extern "C" fn lansync_server_list_devices(
     match h {
         LanSyncHandle::Server(s) => match s.list_devices_json() {
             Ok(json) => set_out_string(out_json, &json),
+            Err(e) => err_to_code(&e),
+        },
+        _ => -4,
+    }
+}
+
+/// Admin pairing status JSON for local UI polling.
+#[no_mangle]
+pub extern "C" fn lansync_server_pairing_status(
+    handle: *mut LanSyncHandle,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    match h {
+        LanSyncHandle::Server(s) => match s.pairing_status_json() {
+            Ok(json) => set_out_string(out_json, &json),
+            Err(e) => err_to_code(&e),
+        },
+        _ => -4,
+    }
+}
+
+/// Cancel active pairing session (dialog dismissed).
+#[no_mangle]
+pub extern "C" fn lansync_server_cancel_pairing(handle: *mut LanSyncHandle) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    match h {
+        LanSyncHandle::Server(s) => match s.cancel_pairing() {
+            Ok(()) => 0,
+            Err(e) => err_to_code(&e),
+        },
+        _ => -4,
+    }
+}
+
+/// Remove a paired device; returns 0 if removed, 1 if not found, <0 on error.
+#[no_mangle]
+pub extern "C" fn lansync_server_revoke_device(
+    handle: *mut LanSyncHandle,
+    device_id: *const c_char,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let id = unsafe {
+        match device_id.as_ref() {
+            Some(p) => match CStr::from_ptr(p).to_str() {
+                Ok(s) => s,
+                Err(_) => return -2,
+            },
+            None => return -2,
+        }
+    };
+    match h {
+        LanSyncHandle::Server(s) => match s.revoke_device(id) {
+            Ok(true) => 0,
+            Ok(false) => 1,
             Err(e) => err_to_code(&e),
         },
         _ => -4,

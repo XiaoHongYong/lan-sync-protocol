@@ -360,73 +360,134 @@ impl SyncClient {
                 .block_on(async { self.pairing_store.save_pairing(&rec).await })?;
             write_json(&data_path(&self.config.data_dir, "pairing.json"), &rec)?;
         }
-        self.runtime.block_on(async {
-            let http = bootstrap_http()?;
-            // Move identity out temporarily for ClientAuth ownership.
-            let identity = {
-                let guard = self.identity.lock();
-                DeviceIdentity::from_parts(
-                    guard.device_id().clone(),
-                    guard.secret_key_bytes(),
-                )
-            };
-            let mut auth = ClientAuth::new(
-                identity,
-                pairing.server_id.clone(),
-                &pairing.server_public_key,
-            )?;
-            let (_did, _kid, client_ephemeral, client_nonce) = auth.begin()?;
-            let auth_req = DeviceAuthRequest {
-                v: API_V,
-                device_id: self.identity.lock().device_id().clone(),
-                key_id: self.identity.lock().key_id(),
-                client_ephemeral,
-                client_nonce,
-            };
-            let auth_resp: DeviceAuthResponse = http
-                .post(format!("{}{}", base, paths::DEVICE_AUTH))
-                .json(&auth_req)
-                .send()
-                .await
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-                .error_for_status()
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-                .json()
-                .await
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+        let auth_url = format!("{}{}", base, paths::DEVICE_AUTH);
+        let confirm_url = format!("{}{}", base, paths::DEVICE_AUTH_CONFIRM);
+        eprintln!("[lan-sync] connect begin url={auth_url}");
+        let result: Result<()> = self.runtime.block_on(async {
+            // 鸿蒙上 reqwest 全局 timeout 偶发不生效；外层再加 tokio timeout 保底。
+            match tokio::time::timeout(Duration::from_secs(8), async {
+                let http = bootstrap_http()?;
+                let device_id = self.identity.lock().device_id().clone();
+                // 鸿蒙上 POST /device/auth 可能一直不返回；先用 GET 预检（与 addManual 同路径）。
+                let probe_url = format!(
+                    "{}{}?device_id={}",
+                    base,
+                    paths::DEVICE_INFO,
+                    device_id.as_str()
+                );
+                eprintln!("[lan-sync] connect GET device/info probe");
+                match http
+                    .get(&probe_url)
+                    .timeout(Duration::from_secs(5))
+                    .header("Connection", "close")
+                    .send()
+                    .await
+                {
+                    Ok(probe) => {
+                        let status = probe.status();
+                        eprintln!("[lan-sync] connect probe status={status}");
+                        if status.as_u16() == 401 {
+                            let bytes = probe.bytes().await.map_err(|e| {
+                                Error::Storage(format!("http: {}", error_chain(&e)))
+                            })?;
+                            return Err(map_http_error_body(&bytes, status));
+                        }
+                        // 204/200：设备仍在；404：旧服务端无此接口，继续走 POST。
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[lan-sync] connect probe failed, fallback to auth: {}",
+                            error_chain(&e)
+                        );
+                    }
+                }
 
-            let (client_signature, mac) = auth.on_auth_response(
-                auth_resp.session_id.clone(),
-                &auth_resp.server_ephemeral,
-                &auth_resp.server_nonce,
-                &auth_resp.server_signature,
-            )?;
-            let confirm = DeviceAuthConfirmRequest {
-                v: API_V,
-                session_id: auth_resp.session_id,
-                client_signature,
-                mac,
-            };
-            let confirm_resp: crate::api::DeviceAuthConfirmResponse = http
-                .post(format!("{}{}", base, paths::DEVICE_AUTH_CONFIRM))
-                .json(&confirm)
-                .send()
-                .await
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-                .error_for_status()
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-                .json()
-                .await
-                .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
-            let session = auth.finish(&confirm_resp.mac, confirm_resp.session_expires_at)?;
+                let identity = {
+                    let guard = self.identity.lock();
+                    DeviceIdentity::from_parts(
+                        guard.device_id().clone(),
+                        guard.secret_key_bytes(),
+                    )
+                };
+                let mut auth = ClientAuth::new(
+                    identity,
+                    pairing.server_id.clone(),
+                    &pairing.server_public_key,
+                )?;
+                let (_did, _kid, client_ephemeral, client_nonce) = auth.begin()?;
+                let auth_req = DeviceAuthRequest {
+                    v: API_V,
+                    device_id,
+                    key_id: self.identity.lock().key_id(),
+                    client_ephemeral,
+                    client_nonce,
+                };
+                eprintln!("[lan-sync] connect POST device/auth");
+                let auth_http = http
+                    .post(&auth_url)
+                    .timeout(Duration::from_secs(5))
+                    .header("Connection", "close")
+                    .header("Expect", "")
+                    .json(&auth_req)
+                    .send()
+                    .await
+                    .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+                eprintln!(
+                    "[lan-sync] connect auth status={}",
+                    auth_http.status()
+                );
+                let auth_resp: DeviceAuthResponse = json_response(auth_http).await?;
 
-            *self.session.lock() = Some(ClientSession {
-                http,
-                base_url: base,
-                session,
-            });
-            Ok(())
-        })
+                let (client_signature, mac) = auth.on_auth_response(
+                    auth_resp.session_id.clone(),
+                    &auth_resp.server_ephemeral,
+                    &auth_resp.server_nonce,
+                    &auth_resp.server_signature,
+                )?;
+                let confirm = DeviceAuthConfirmRequest {
+                    v: API_V,
+                    session_id: auth_resp.session_id,
+                    client_signature,
+                    mac,
+                };
+                let confirm_http = http
+                    .post(&confirm_url)
+                    .timeout(Duration::from_secs(5))
+                    .json(&confirm)
+                    .send()
+                    .await
+                    .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+                let confirm_resp: crate::api::DeviceAuthConfirmResponse =
+                    json_response(confirm_http).await?;
+                let session = auth.finish(&confirm_resp.mac, confirm_resp.session_expires_at)?;
+
+                *self.session.lock() = Some(ClientSession {
+                    http,
+                    base_url: base.clone(),
+                    session,
+                });
+                Ok(())
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(Error::Storage(
+                    "连接超时：无法完成身份验证（请确认与电脑在同一局域网）".into(),
+                )),
+            }
+        });
+        if let Err(ref e) = result {
+            eprintln!("[lan-sync] connect failed: {e}");
+            if matches!(
+                e.code(),
+                Some(ErrorCode::Unauthenticated) | Some(ErrorCode::DeviceRevoked)
+            ) {
+                let _ = self.unpair();
+            }
+        } else {
+            eprintln!("[lan-sync] connect ok");
+        }
+        result
     }
 
     /// JSON of persisted pairing (`{}` if none). Used by the HarmonyOS UI after restart.
@@ -576,12 +637,17 @@ async fn sealed_roundtrip<T: serde::Serialize, R: serde::de::DeserializeOwned>(
         .json(&env)
         .send()
         .await
-        .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-        .error_for_status()
-        .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?
-        .json::<Envelope>()
+        .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|e| Error::Storage(format!("http: {}", error_chain(&e))))?;
+    if !status.is_success() {
+        return Err(map_http_error_body(&bytes, status));
+    }
+    let resp: Envelope = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Storage(format!("http: {e}")))?;
     let s2c: [u8; KEY_LEN] = *cs.session.s2c_key();
     let plain = cs.session.open(&s2c, method, path, &resp)?;
     Ok(serde_json::from_slice(&plain)?)
@@ -600,6 +666,8 @@ fn map_http_error_body(bytes: &[u8], status: reqwest::StatusCode) -> Error {
             "pairing session not joinable" => "当前配对无法加入，请在电脑上重新生成验证码",
             "pairing not awaiting confirm" => "配对步骤乱序，请在电脑上重新生成验证码后再试",
             "pairing not approved" => "电脑尚未批准该设备，请在网页点击「批准设备」",
+            "unknown device" => "连接被拒绝：电脑已移除此设备，请重新加入",
+            "device revoked" => "连接被拒绝：电脑已移除此设备，请重新加入",
             other => other,
         };
         let code = match body.error.code.as_str() {
@@ -608,6 +676,9 @@ fn map_http_error_body(bytes: &[u8], status: reqwest::StatusCode) -> Error {
             "not_found" => ErrorCode::NotFound,
             "bad_request" => ErrorCode::BadRequest,
             "unauthenticated" => ErrorCode::Unauthenticated,
+            "device_revoked" => ErrorCode::DeviceRevoked,
+            "session_expired" => ErrorCode::SessionExpired,
+            "forbidden" => ErrorCode::Forbidden,
             _ => ErrorCode::Internal,
         };
         return Error::protocol(code, message);
@@ -695,10 +766,15 @@ fn https_url(host: &str, port: u16, path: &str) -> Result<String> {
 fn bootstrap_http() -> Result<reqwest::Client> {
     // Pre-pairing and first connect accept the self-signed cert; fingerprint is
     // checked during pairing (`on_approved`) and against mDNS TXT thereafter.
+    // 连接超时单独收紧，避免局域网不可达时 UI 长时间卡在「建立会话」。
     crate::runtime::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(30))
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| Error::Storage(format!("http client: {}", error_chain(&e))))
 }

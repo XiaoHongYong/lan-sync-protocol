@@ -38,6 +38,15 @@ impl DeviceStore for MemoryDeviceStore {
             .filter(|d| d.status == crate::types::device::DeviceStatus::Active)
             .count())
     }
+
+    async fn remove_device(&self, device_id: &DeviceId) -> Result<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .remove(device_id.as_str())
+            .is_some())
+    }
 }
 
 /// In-memory pairing store.

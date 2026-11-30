@@ -199,6 +199,19 @@ impl SyncServer {
         pm.reject()
     }
 
+    /// Cancel the active pairing session (any non-terminal state).
+    pub fn cancel_pairing(&self) -> Result<()> {
+        let mut pm = self.state.pairing.lock();
+        pm.cancel(None)
+    }
+
+    /// Local admin pairing status JSON for UI polling.
+    pub fn pairing_status_json(&self) -> Result<String> {
+        let mut pm = self.state.pairing.lock();
+        let status = pm.admin_status();
+        Ok(serde_json::to_string(&status)?)
+    }
+
     /// List paired devices as JSON.
     pub fn list_devices_json(&self) -> Result<String> {
         let rt = self
@@ -208,6 +221,35 @@ impl SyncServer {
         let devices = self.state.devices.clone();
         let list = rt.block_on(async move { devices.list_devices().await })?;
         Ok(serde_json::to_string(&list)?)
+    }
+
+    /// Remove a paired device and close its sessions; persists devices.json.
+    pub fn revoke_device(&self, device_id: &str) -> Result<bool> {
+        let rt = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| Error::InvalidState("server not started".into()))?;
+        let id = crate::ids::DeviceId::parse(device_id)
+            .map_err(|_| Error::InvalidState("invalid device_id".into()))?;
+        let devices = self.state.devices.clone();
+        let data_dir = self.state.config.data_dir.clone();
+        let id_for_store = id.clone();
+        let removed = rt.block_on(async move {
+            let ok = devices.remove_device(&id_for_store).await?;
+            if ok {
+                let list = devices.list_devices().await?;
+                crate::runtime::persist::write_json(
+                    &crate::runtime::persist::data_path(&data_dir, "devices.json"),
+                    &list,
+                )?;
+            }
+            Ok::<bool, Error>(ok)
+        })?;
+        {
+            let mut sessions = self.state.sessions.lock();
+            sessions.close_device_sessions(&id);
+        }
+        Ok(removed)
     }
 
     /// Stop the server.
